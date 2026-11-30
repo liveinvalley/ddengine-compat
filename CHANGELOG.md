@@ -3,11 +3,22 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version numbers follow [Semantic Versioning](https://semver.org/).
 At release time, the section whose heading matches the tag (`## [X.Y.Z]`) becomes the Release notes ([releasing.md](docs/releasing.md)).
 
-## [Unreleased]
+## [0.3.0] - 2026-11-30
 
 The first public release. Versions up to 0.2.0 were not published.
 
 The DLL behaves as in 0.2.0: its code is unchanged apart from comments.
+
+### What this is
+A drop-in replacement for `ddengine64.dll` / `ddengine.dll`, the screen-capture DLL that the UltraVNC server (winvnc) loads when "Video driver" is on. It fixes the screen staying black after returning from a UAC prompt, the lock screen or the logon screen. Only the DLL is replaced; winvnc itself is not modified. This is an unofficial, independent project, not affiliated with or endorsed by the UltraVNC team.
+
+### Installing
+1. Download the zip that matches your winvnc: `x64` for a 64-bit winvnc (`ddengine64.dll`), `x86` for a 32-bit one (`ddengine.dll`) ([usage.md §2](docs/usage.md#2-64-bit-and-32-bit)).
+2. Check the download against `SHA256SUMS.txt`, for example with `Get-FileHash <zip> -Algorithm SHA256` in PowerShell.
+3. Stop the UltraVNC service, keep the original DLL, put the new one next to `winvnc.exe` and start the service again ([usage.md §3](docs/usage.md#3-installing)).
+4. To roll back, put the original DLL back ([usage.md §5](docs/usage.md#5-rolling-back)).
+
+Try it on one machine of your own first.
 
 ### Environment checked and known limitations
 - Checked on one real machine (Windows 11, x64, a single 1920×1080 monitor, UltraVNC running as a service): no black screen after UAC, lock, sign-out, sign-in or reboot ([verification.md](docs/verification.md)).

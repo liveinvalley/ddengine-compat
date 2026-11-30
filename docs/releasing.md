@@ -16,7 +16,7 @@ Release files (zips with the DLL and `ddtest`) are built by GitHub Actions from 
 2. Set the version in the top-level `Cargo.toml`, then run `cargo check` so that `Cargo.lock` follows.
 3. If a dependency changed, bring `THIRD-PARTY-NOTICES.md` in step with `Cargo.lock` (the command is at the top of that file).
 4. Check locally: `./scripts/build-cross.sh`, or on Windows the commands in [testing.md §1](testing.md#1-l0-and-l1-build-unit-tests-exports).
-5. Commit to `main` and make sure CI passes.
+5. Merge the change into `main` through a pull request (direct pushes to `main` are blocked) and make sure CI passes.
 
 ### 2. Tag
 
