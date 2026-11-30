@@ -99,6 +99,10 @@ jobs:
             if ($line -match '^## \[') { $keep = $line.StartsWith("## [$ver]"); continue }
             if ($keep) { $line }
           }
+          # The Release page does not resolve relative links: point them at
+          # the files as of this tag.
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/blob/$tag/"
+          $notes = $notes -replace '\]\((?!https?://|#)([^)\s]+)\)', ('](' + $base + '$1)')
           $notes | Set-Content -Encoding utf8 notes.md
           $flags = @()
           if ($tag.Contains('-')) { $flags += '--prerelease' }
