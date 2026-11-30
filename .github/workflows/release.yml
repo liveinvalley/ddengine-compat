@@ -1,0 +1,107 @@
+# Release flow: push a tag like v0.3.0 (or v0.3.0-rc.1 for a prerelease).
+# See docs/releasing.md. Binaries are built here, never committed.
+#
+# The DLL and ddtest are built with the MSVC targets (static CRT) for x64 and
+# x86.
+#
+# One job: test, build, package and create the release on the same Windows
+# runner. No workflow artifact is uploaded, so a release does not depend on
+# artifact storage.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches the version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v') -replace '-.*$', ''
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw "version not found in Cargo.toml" }
+          $cargoVer = $Matches[1]
+          if ($ver -ne $cargoVer) { throw "tag $tag does not match Cargo.toml version $cargoVer" }
+          Write-Host "version $cargoVer OK"
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
+
+      - name: Test
+        run: |
+          cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build (x64 and x86)
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --release --target i686-pc-windows-msvc
+
+      - name: Check exports
+        run: |
+          python -m pip install --quiet pefile
+          python tools/check_exports.py target/x86_64-pc-windows-msvc/release/ddengine.dll target/i686-pc-windows-msvc/release/ddengine.dll
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $dist = "dist"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          $files = @()
+          foreach ($arch in @(
+              @{ name = "x64"; dir = "target/x86_64-pc-windows-msvc/release"; dll = "ddengine64.dll"; exe = "ddtest64.exe" },
+              @{ name = "x86"; dir = "target/i686-pc-windows-msvc/release";   dll = "ddengine.dll";   exe = "ddtest32.exe" })) {
+            $stage = "$dist/ddengine-compat-$tag-$($arch.name)"
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            Copy-Item "$($arch.dir)/ddengine.dll" "$stage/$($arch.dll)"
+            Copy-Item "$($arch.dir)/ddtest.exe" "$stage/$($arch.exe)"
+            # The documents go in with their names and folders unchanged, so
+            # that the links between them work inside the zip.
+            Copy-Item README.md, CHANGELOG.md, LICENSE, THIRD-PARTY-NOTICES.md $stage
+            Copy-Item -Recurse docs "$stage/docs"
+            $zip = "$dist/ddengine-compat-$tag-$($arch.name).zip"
+            Compress-Archive -Path $stage -DestinationPath $zip
+            Remove-Item -Recurse -Force $stage
+            $files += $zip
+          }
+          $sums = foreach ($f in $files) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$h  $(Split-Path $f -Leaf)"
+          }
+          $sums | Set-Content -Encoding ascii "$dist/SHA256SUMS.txt"
+          Get-ChildItem $dist | Format-Table Name, Length
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          # Release notes: the CHANGELOG section whose heading is "## [<ver>]"
+          # (a "## [0.3.0-rc.1]" heading does not match "## [0.3.0]").
+          $keep = $false
+          $notes = foreach ($line in Get-Content CHANGELOG.md -Encoding utf8) {
+            if ($line -match '^## \[') { $keep = $line.StartsWith("## [$ver]"); continue }
+            if ($keep) { $line }
+          }
+          $notes | Set-Content -Encoding utf8 notes.md
+          $flags = @()
+          if ($tag.Contains('-')) { $flags += '--prerelease' }
+          gh release create $tag (Get-ChildItem dist/*).FullName `
+            --verify-tag --title "ddengine-compat $tag" --notes-file notes.md --generate-notes @flags
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }

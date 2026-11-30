@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # Clippy and unit tests on Windows (all modules, including the Windows
+    # ones), then the DLL and ddtest with the MSVC toolchain for x64 and x86
+    # (static CRT, see .cargo/config.toml) and the export check.
+    # The runners have no display: DXGI behaviour is not tested here
+    # (docs/testing.md).
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
+
+      - name: Clippy (x64)
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Unit tests (x64)
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build x64 and x86
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --release --target i686-pc-windows-msvc
+
+      - name: Check exports
+        run: |
+          python -m pip install --quiet pefile
+          python tools/check_exports.py target/x86_64-pc-windows-msvc/release/ddengine.dll target/i686-pc-windows-msvc/release/ddengine.dll
+
+  linux:
+    # The portable modules (abi, geometry, deadline, ring, slot, log, and
+    # ddtest's contract and image code) on Linux.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests and clippy
+        run: |
+          rustup component add clippy
+          cargo test
+          cargo clippy --all-targets -- -D warnings

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ddengine-compat contributors
+# See LICENSE for terms.
+
+[package]
+name = "ddtest"
+description = "Drives ddengine(64).dll the way winvnc does, without UltraVNC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependency on the ddengine crate, on purpose: ddtest stands in for winvnc
+# and states the contract (names, layout, signatures) on its own, from
+# docs/spec/ultravnc-ddengine-contract.md. A mistake in the DLL's copy of the
+# contract must not be shared by the tool that checks it.
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

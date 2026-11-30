@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ddengine-compat contributors
+# See LICENSE for terms.
+
+# Link the C runtime statically on MSVC: the DLL and ddtest then need no
+# VC++ redistributable on the target PC.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

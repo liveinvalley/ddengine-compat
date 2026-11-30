@@ -1,0 +1,13 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 ddengine-compat contributors
+; See LICENSE for terms.
+;
+; Export names must be undecorated: winvnc uses GetProcAddress("StartW8") etc.
+EXPORTS
+    StartW8
+    StartW8V2
+    StopW8
+    LockW8
+    UnlockW8
+    ShowCursorW8
+    HideCursorW8

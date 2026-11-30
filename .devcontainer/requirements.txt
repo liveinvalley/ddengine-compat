@@ -1,0 +1,4 @@
+# Pinned so every container builds with the same toolchain.
+ziglang==0.17.1
+cargo-zigbuild==0.24.1
+pefile==2024.8.26
