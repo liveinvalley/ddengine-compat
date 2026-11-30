@@ -96,8 +96,9 @@ impl<M: RingMemory> ChangeRing<M> {
         let mut c = self.counter_atomic().load(Ordering::Relaxed);
         for r in pending.iter().map(|i| i.rect()) {
             // wrapping: winvnc could have written any value into the counter
+            // (u32::MAX wraps to 0, which is not a valid index either)
             let mut next = c.wrapping_add(1);
-            if next >= MAX_CHANGES_BUF {
+            if !(1..MAX_CHANGES_BUF).contains(&next) {
                 next = 1;
             }
             let rec = ChangesRecord {
@@ -259,5 +260,26 @@ pub(crate) mod tests {
         }
         assert_eq!(ring.publish(&mut Dirty::new(), true), 0);
         assert_eq!(ring.unread(), 0); // consumer_idle is applied before the empty check
+    }
+
+    #[test]
+    fn ring_07_any_counter_value_continues_inside_1_to_1999() {
+        // The counter lives in shared memory; whatever it holds, the next
+        // record goes to a valid index and index 0 stays untouched.
+        for (start, expected) in [
+            (0, 1),
+            (1999, 1),
+            (2000, 1),
+            (5000, 1),
+            (u32::MAX - 1, 1),
+            (u32::MAX, 1), // + 1 wraps to 0
+        ] {
+            let (mem, mut ring) = fixture();
+            mem.set_counter(start);
+            assert_eq!(ring.publish(&mut one(), true), 1);
+            assert_eq!(ring.counter(), expected, "from {start}");
+            assert_eq!(mem.rec(expected).rect.left, 10, "from {start}");
+            assert_eq!(mem.rec(0), ChangesRecord::default(), "from {start}");
+        }
     }
 }
