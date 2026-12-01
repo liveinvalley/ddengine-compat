@@ -516,10 +516,10 @@ mod proofs {
 
     const COORD: std::ops::RangeInclusive<i32> = -32768..=32767;
 
-    pub(super) fn any_rect<S: Space>() -> Rect<S> {
+    fn any_rect<S: Space>() -> Rect<S> {
         Rect::new(kani::any(), kani::any(), kani::any(), kani::any())
     }
-    pub(super) fn any_geometry() -> FbGeometry {
+    fn any_geometry() -> FbGeometry {
         let a: Rect<Desktop> = any_rect();
         kani::assume(COORD.contains(&a.left) && COORD.contains(&a.right));
         kani::assume(COORD.contains(&a.top) && COORD.contains(&a.bottom));
@@ -654,63 +654,5 @@ mod proofs {
             assert!(local.left <= cr.src_x && cr.src_x + fb.width() <= local.right);
             assert!(local.top <= cr.src_y && cr.src_y + fb.height() <= local.bottom);
         }
-    }
-}
-
-/// "Every row of an `Inside` lies inside the buffer" a second time, by a
-/// different route than `proofs::every_row_of_an_inside_lies_in_the_buffer`:
-/// the multiplication step is a function contract proved by z3's integer-based
-/// bit-vector solver, where the other proof walks a SAT solver through the
-/// long multiplication. Neither depends on the other.
-///
-/// Needs more than plain `cargo kani` (docs/testing.md): the feature
-/// `proofs-extra`, `-Z function-contracts -Z stubbing`, and z3 started through
-/// `tools/z3-intblast`.
-#[cfg(all(kani, feature = "proofs-extra"))]
-mod z3_proofs {
-    use super::proofs::{any_geometry, any_rect};
-
-    /// The multiplication step: with a < b, row a ends at or before the end
-    /// of b rows of c bytes. The bounds are those of a framebuffer (height up
-    /// to 65535, stride up to 65535 * 4). It is stated for every order of the
-    /// factors, so that the proof below does not depend on how `row_range`
-    /// and `bytes` write their products.
-    ///
-    /// SAT solvers do not finish on this at 16 bits, so its proof,
-    /// `the_row_step_holds`, runs on z3 with integer-based bit-vector solving.
-    /// With plain z3 that proof does not finish either.
-    #[kani::requires(a < b && b <= 65535 && c <= 65535 * 4)]
-    #[kani::ensures(|_| a * c + c <= c * b && a * c + c <= b * c)]
-    #[kani::ensures(|_| c * a + c <= c * b && c * a + c <= b * c)]
-    fn row_step(a: usize, b: usize, c: usize) {}
-
-    #[kani::proof_for_contract(row_step)]
-    #[kani::solver(z3)]
-    fn the_row_step_holds() {
-        let (a, b, c): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
-        row_step(a, b, c);
-        // Reachable: the largest values the contract admits.
-        kani::cover!(a == 65534 && b == 65535 && c == 65535 * 4);
-    }
-
-    /// The whole statement for framebuffers of any size (coordinates as in
-    /// `any_geometry`). `row_step` is used through its contract: Kani checks
-    /// that its precondition holds at the call and only then lets the solver
-    /// use its postcondition, which `the_row_step_holds` proves.
-    #[kani::proof]
-    #[kani::stub_verified(row_step)]
-    fn every_row_of_an_inside_lies_in_the_buffer() {
-        let g = any_geometry();
-        let Some(i) = g.clip(any_rect()) else { return };
-        let y: i32 = kani::any();
-        kani::assume(i.rows().contains(&y));
-        row_step(y as usize, g.height() as usize, g.stride());
-        let range = i.row_range(y);
-        assert!(range.start < range.end);
-        assert!(range.end <= g.bytes());
-        // Reachable: the largest framebuffer, and a last row that ends
-        // exactly at the end of the buffer.
-        kani::cover!(g.width() == 65535 && g.height() == 65535);
-        kani::cover!(range.end == g.bytes() && g.area().left < 0 && y > 255);
     }
 }

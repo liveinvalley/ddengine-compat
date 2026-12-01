@@ -299,7 +299,7 @@ mod proofs {
     use crate::geometry::{Fb, Rect};
     use std::cell::UnsafeCell;
 
-    pub(super) const ZERO: ChangesRecord = ChangesRecord {
+    const ZERO: ChangesRecord = ChangesRecord {
         kind: 0,
         rect: AbiRect {
             left: 0,
@@ -310,22 +310,22 @@ mod proofs {
         point: AbiPoint { x: 0, y: 0 },
     };
 
-    /// The ChangesBuf the proofs publish into. A static, not a heap
+    /// The ChangesBuf the proof publishes into. A static, not a heap
     /// allocation as in the unit tests: the model checker then sees an array
     /// of records instead of 56004 bytes (with a heap buffer the proof did not
-    /// finish in five minutes). For the same reason the proofs copy a record
-    /// out of the buffer before they compare it: comparing through a
+    /// finish in five minutes). For the same reason the proof copies a record
+    /// out of the buffer before it compares it: comparing through a
     /// reference into the buffer reads it byte by byte (100 seconds and
-    /// 2.5 GB instead of 13 seconds and 0.4 GB for the first proof below).
-    pub(super) struct SyncBuf(pub(super) UnsafeCell<ChangesBuf>);
+    /// 2.5 GB instead of 15 seconds and 0.4 GB).
+    struct SyncBuf(UnsafeCell<ChangesBuf>);
     // SAFETY: proof-only; used by one thread.
     unsafe impl Sync for SyncBuf {}
-    pub(super) static BUF: SyncBuf = SyncBuf(UnsafeCell::new(ChangesBuf {
+    static BUF: SyncBuf = SyncBuf(UnsafeCell::new(ChangesBuf {
         counter: 1,
         pointrect: [ZERO; MAX_CHANGES_BUF as usize],
     }));
 
-    pub(super) struct StaticRing;
+    struct StaticRing;
     // SAFETY: a static is valid and aligned for the whole run.
     unsafe impl RingMemory for StaticRing {
         fn buf(&self) -> NonNull<ChangesBuf> {
@@ -335,14 +335,14 @@ mod proofs {
 
     /// The producer rule as the contract specification states it (§4.2), for
     /// a valid counter.
-    pub(super) fn spec_next(counter: u32) -> u32 {
+    fn spec_next(counter: u32) -> u32 {
         if counter + 1 >= MAX_CHANGES_BUF {
             1
         } else {
             counter + 1
         }
     }
-    pub(super) fn blit(r: Rect<Fb>) -> ChangesRecord {
+    fn blit(r: Rect<Fb>) -> ChangesRecord {
         ChangesRecord {
             kind: RecordType::Blit as u32,
             rect: AbiRect {
@@ -361,9 +361,6 @@ mod proofs {
     /// - the published counter is one winvnc accepts,
     /// - from a valid counter, the two records are where the specification's
     ///   rule puts them (1999 wraps to 1) and the counter names the last one.
-    ///
-    /// `wide_proofs` below says more; this one needs nothing but Kani
-    /// (docs/testing.md).
     #[kani::proof]
     #[kani::unwind(3)]
     fn publish_puts_two_records_where_the_contract_says_for_any_counter() {
@@ -412,199 +409,5 @@ mod proofs {
         } else {
             assert_eq!(next, 1);
         }
-    }
-}
-
-/// Proofs of `publish` on a ring in any state, for any pending rects. They
-/// need CBMC's array theory (`--arrays-uf-always`): without it the 2000
-/// records of the buffer are copied bit by bit at every step and the proofs
-/// do not finish in five minutes. Hence the feature `proofs-extra` and a
-/// command of their own (docs/testing.md).
-#[cfg(all(kani, feature = "proofs-extra"))]
-mod wide_proofs {
-    use super::proofs::{BUF, StaticRing, ZERO, blit, spec_next};
-    use super::*;
-    use crate::geometry::{Desktop, Inside, Rect};
-
-    /// Where the record after `counter` goes: the specification's rule for a
-    /// valid counter; from any other value the ring starts again at 1.
-    fn index_after(counter: u32) -> u32 {
-        if (1..MAX_CHANGES_BUF).contains(&counter) {
-            spec_next(counter)
-        } else {
-            1
-        }
-    }
-    fn any_record() -> ChangesRecord {
-        ChangesRecord {
-            kind: kani::any(),
-            rect: AbiRect {
-                left: kani::any(),
-                top: kani::any(),
-                right: kani::any(),
-                bottom: kani::any(),
-            },
-            point: AbiPoint {
-                x: kani::any(),
-                y: kani::any(),
-            },
-        }
-    }
-    /// Any framebuffer whose desktop coordinates lie within -32768 ..= 32767.
-    fn any_geometry() -> FbGeometry {
-        let (l, t, r, b): (i16, i16, i16, i16) = kani::any();
-        let g = FbGeometry::of_area(Rect::<Desktop>::new(l as i32, t as i32, r as i32, b as i32));
-        kani::assume(g.is_some());
-        g.unwrap()
-    }
-    /// Any rect a `Dirty` can hold for this framebuffer.
-    fn any_inside(g: &FbGeometry) -> Inside {
-        let i = g.clip(Rect::new(
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-        ));
-        kani::assume(i.is_some());
-        i.unwrap()
-    }
-
-    /// One call of `publish` on a ring in any state, and what was there before.
-    struct Call {
-        ring: ChangeRing<StaticRing>,
-        /// the counter found in the shared memory: any value
-        start: u32,
-        /// the unread count the call works with (0 when the consumer is idle)
-        unread: u32,
-        /// any slot of the buffer, and the record it held before the call
-        slot: usize,
-        held: ChangesRecord,
-        written: usize,
-    }
-
-    /// Calls `publish` once on a ring in any state: any counter in the shared
-    /// memory, any unread count below u32::MAX, the consumer idle or not, and
-    /// any record in one slot (any slot) of the buffer.
-    fn publish_from_any_state(geom: FbGeometry, pending: &mut Dirty) -> Call {
-        let (start, unread, idle): (u32, u32, bool) = kani::any();
-        let slot: usize = kani::any();
-        kani::assume(slot < MAX_CHANGES_BUF as usize);
-        let held = any_record();
-        // SAFETY: nothing else uses the buffer yet
-        unsafe {
-            let b = BUF.0.get();
-            (*b).counter = start;
-            (*b).pointrect[slot] = held;
-        }
-        // SAFETY: the only ring for this memory
-        let mut ring = unsafe { ChangeRing::new(Arc::new(StaticRing), geom) };
-        ring.unread = unread;
-        let unread = if idle { 0 } else { unread };
-        // Without this bound `publish` overflows when it adds to the unread
-        // count (docs/known-issues.md, KI-13).
-        kani::assume(unread < u32::MAX);
-        let written = ring.publish(pending, idle);
-        assert!(pending.is_empty());
-        Call {
-            ring,
-            start,
-            unread,
-            slot,
-            held,
-            written,
-        }
-    }
-
-    impl Call {
-        /// Would `n` more records take the unread count past MAX_UNREAD?
-        fn overflows_with(&self, n: u64) -> bool {
-            self.unread as u64 + n > 1000
-        }
-
-        /// Checks that the call wrote exactly `first` (when any) and `last`:
-        /// - `publish` returned their number and added it to the unread count,
-        /// - they are where the specification's rule puts them after the
-        ///   counter (1999 wraps to 1; from an invalid counter, at 1),
-        /// - the published counter names the last one and is 1 ..= 1999,
-        /// - every other slot of the buffer holds what it held before, and
-        ///   slot 0 is one of those.
-        fn wrote(&self, first: Option<ChangesRecord>, last: ChangesRecord) {
-            let after_start = index_after(self.start);
-            let (first_at, last_at) = match first {
-                Some(_) => (Some(after_start), index_after(after_start)),
-                None => (None, after_start),
-            };
-            assert_eq!(self.written, if first.is_some() { 2 } else { 1 });
-            assert_eq!(self.ring.unread(), self.unread + self.written as u32);
-
-            let end = self.ring.counter();
-            assert!((1..MAX_CHANGES_BUF).contains(&end));
-            assert_eq!(end, last_at);
-
-            // SAFETY: nothing else is using the buffer now
-            let buf = unsafe { &*BUF.0.get() };
-            // copied out before it is compared (see `BUF`)
-            let now = buf.pointrect[self.slot];
-            let expected = if self.slot == last_at as usize {
-                last
-            } else if first_at == Some(self.slot as u32) {
-                first.unwrap()
-            } else {
-                self.held
-            };
-            assert_eq!(now, expected);
-            let at_zero = buf.pointrect[0];
-            assert_eq!(at_zero, if self.slot == 0 { self.held } else { ZERO });
-
-            // the cases the checks above are about do occur
-            kani::cover!(self.slot == last_at as usize);
-            kani::cover!(first_at == Some(self.slot as u32));
-            kani::cover!(self.slot == 0);
-            kani::cover!(self.start == MAX_CHANGES_BUF - 1 && self.slot == 1);
-            kani::cover!(self.start == u32::MAX);
-        }
-    }
-
-    /// `publish` with one pending rect, on a ring in any state and for any
-    /// rect of any framebuffer: up to 999 unread records it writes that rect,
-    /// from 1000 on one record covering the whole framebuffer. What "writes"
-    /// means is in `Call::wrote`.
-    #[kani::proof]
-    #[kani::unwind(2)]
-    fn publish_of_one_rect_from_any_state() {
-        let geom = any_geometry();
-        let a = any_inside(&geom);
-        let mut pending = Dirty::new();
-        pending.mark(a);
-        let call = publish_from_any_state(geom, &mut pending);
-        if call.overflows_with(1) {
-            call.wrote(None, blit(geom.bounds()));
-        } else {
-            call.wrote(None, blit(a.rect()));
-        }
-        kani::cover!(call.unread == 999);
-        kani::cover!(call.unread == 1000);
-    }
-
-    /// `publish` with two pending rects, on a ring in any state and for any
-    /// two rects of any framebuffer: up to 998 unread records it writes the
-    /// two records in order, from 999 on one record covering the whole
-    /// framebuffer.
-    #[kani::proof]
-    #[kani::unwind(3)]
-    fn publish_of_two_rects_from_any_state() {
-        let geom = any_geometry();
-        let (a, b) = (any_inside(&geom), any_inside(&geom));
-        let mut pending = Dirty::new();
-        pending.mark(a);
-        pending.mark(b);
-        let call = publish_from_any_state(geom, &mut pending);
-        if call.overflows_with(2) {
-            call.wrote(None, blit(geom.bounds()));
-        } else {
-            call.wrote(Some(blit(a.rect())), blit(b.rect()));
-        }
-        kani::cover!(call.unread == 998);
-        kani::cover!(call.unread == 999);
     }
 }

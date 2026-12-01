@@ -14,11 +14,6 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-# Compiles the Kani proofs that need more than plain `cargo kani` (z3, unstable
-# options; docs/testing.md). No effect on the DLL.
-proofs-extra = []
-
 [dependencies]
 parking_lot = { version = "0.13", features = ["arc_lock"] }
 

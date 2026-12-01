@@ -57,7 +57,7 @@ What is currently open, and what the DLL does not do by design. What has and has
 ### KI-13 The unread count overflows after 2^32 records without a read
 - `ChangeRing::publish` adds the records it wrote to the unread count with no upper bound. If winvnc never resets the screen event, every publish past 1000 unread adds one more (a full-screen record), and at 4,294,967,295 the addition overflows: a panic in builds with overflow checks (tests, debug), a wrap to 0 in the released DLL, after which fine-grained records are published again although nothing was read.
 - Effect: none in practice. At 60 publishes per second it takes about 2.3 years of winvnc not waking once while the engine keeps capturing.
-- Found by a proof ([testing.md §1.1](testing.md#11-proofs)), which therefore assumes an unread count below that value.
+- Found on 2026-12-01 by a proof of `publish` from any ring state, which was run once and not kept ([testing.md §1.1](testing.md#11-proofs)).
 - Possible fix: a saturating addition. Not done: it changes the DLL's code for a state that cannot be reached.
 
 ## Limitations
