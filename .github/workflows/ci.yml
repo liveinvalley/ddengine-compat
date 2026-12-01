@@ -51,3 +51,30 @@ jobs:
           rustup component add clippy
           cargo test
           cargo clippy --all-targets -- -D warnings
+
+  proofs:
+    # The Verus proofs in the portable modules (docs/testing.md §1.1):
+    # properties that hold for every input, proved from the specifications
+    # written on the code. The release is pinned with its published digest;
+    # Verus needs the Rust toolchain that the release names.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERUS_VERSION: 0.2026.11.29.f823b28
+      VERUS_SHA256: 1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+      VERUS_TOOLCHAIN: 1.100.0
+      DD_VERUS_TIMEOUT: 600
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verus
+        run: |
+          zip="verus-$VERUS_VERSION-x86-linux.zip"
+          curl -sSfLO "https://github.com/verus-lang/verus/releases/download/release%2F$VERUS_VERSION/$zip"
+          echo "$VERUS_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+          rustup toolchain install "$VERUS_TOOLCHAIN" --profile minimal
+      - name: Proofs
+        run: |
+          verus --version
+          ./scripts/verus.sh

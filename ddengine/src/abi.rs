@@ -12,7 +12,10 @@
 
 #![forbid(unsafe_code)]
 
+use vstd::prelude::*;
+
 /// Number of slots in the change ring; valid indices are 1 .. MAX_CHANGES_BUF-1.
+#[verus_verify]
 pub const MAX_CHANGES_BUF: u32 = 2000;
 
 /// Record types understood by winvnc (`ChangesRecord::kind`).
@@ -56,6 +59,8 @@ pub struct ChangesRecord {
     pub point: AbiPoint,
 }
 
+// Opaque to Verus: only `ring`'s unverified write touches its fields.
+#[verus_verify(external_body)]
 #[repr(C)]
 pub struct ChangesBuf {
     pub counter: u32,
