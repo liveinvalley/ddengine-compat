@@ -51,3 +51,33 @@ jobs:
           rustup component add clippy
           cargo test
           cargo clippy --all-targets -- -D warnings
+
+  proofs:
+    # The Kani proofs in the portable modules (docs/testing.md): properties
+    # that hold for every input, checked by a model checker. A proof that has
+    # stopped working tends to hang instead of failing, hence the time limits
+    # (10 minutes per set in the script, below the limit of the job).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DD_PROOFS_TIMEOUT: 600
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Install z3
+        # only z3 goes on PATH, not the venv's python and pip
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3"
+          "$RUNNER_TEMP/z3/bin/pip" install --quiet z3-solver==5.4.1.0
+          mkdir "$RUNNER_TEMP/z3-bin"
+          ln -s "$RUNNER_TEMP/z3/bin/z3" "$RUNNER_TEMP/z3-bin/z3"
+          echo "$RUNNER_TEMP/z3-bin" >> "$GITHUB_PATH"
+      - name: Proofs (plain cargo kani)
+        run: ./scripts/proofs.sh base
+      - name: Proofs (z3)
+        run: ./scripts/proofs.sh z3
+      - name: Proofs (array theory)
+        run: ./scripts/proofs.sh arrays

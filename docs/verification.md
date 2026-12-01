@@ -6,12 +6,13 @@ Summary: the DLL has been checked on **one machine** (Windows 11, x64, one monit
 
 ## 1. Checked automatically
 
-`scripts/build-cross.sh` runs these locally (for the host and, cross-built, for Windows); CI (`ci.yml`) runs them on every push with the MSVC toolchain.
+`scripts/build-cross.sh` runs these locally (for the host and, cross-built, for Windows); CI (`ci.yml`) runs them on every push with the MSVC toolchain. The proofs are run by `scripts/proofs.sh` and by their own CI job.
 
 | Check | Covers | Does not cover |
 |---|---|---|
-| Unit tests of `ddengine` (31) | The portable modules: ABI layout, change ring (wrap, unread, folding), geometry (clipping, tile differences, row copies), deadlines and backoff, the engine slot (`LockW8` / `UnlockW8` pairing, including a race) | Anything under `win/` |
+| Unit tests of `ddengine` (32) | The portable modules: ABI layout, change ring (wrap, unread, folding), geometry (clipping, tile differences, row copies), deadlines and backoff, the engine slot (`LockW8` / `UnlockW8` pairing, including a race) | Anything under `win/` |
 | Unit tests of `ddtest` (10) | Counting records across the wrap, the black share, the BMP header, argument parsing, the layout as `ddtest` states it | Its Windows side |
+| Kani proofs of `ddengine` (14, in three sets; [testing.md §1.1](testing.md#11-proofs)). Run locally on 2026-12-01 with Kani 0.68.0 and z3 5.4.1: all pass. The CI job for them has not run yet | For every input: the change ring's next index and one call of `publish`; that clipped rects and their rows lie inside the framebuffer; deadlines across the tick wrap | Two threads, the 32-bit build, more than one call, anything under `win/` |
 | Clippy with warnings as errors, including `undocumented_unsafe_blocks` | Both crates, for Windows and for the host | — |
 | Build for x64 and x86 | That both crates compile and link for Windows | Behaviour |
 | Export check (`tools/check_exports.py`) | The DLL exports the seven functions with undecorated names | Their behaviour |

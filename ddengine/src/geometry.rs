@@ -134,6 +134,8 @@ impl FbGeometry {
     pub fn stride(&self) -> usize {
         self.width() as usize * 4
     }
+    /// (Stride first, as in `Inside::row_range`: the proof that every row
+    /// lies inside the buffer does not finish with the factors swapped.)
     pub fn bytes(&self) -> usize {
         self.stride() * self.height() as usize
     }
@@ -208,8 +210,10 @@ impl Inside {
         })
     }
     /// Byte range of row `y` (absolute) of this rect in a framebuffer-sized buffer.
+    /// (Stride first, as in `FbGeometry::bytes`: the proof that every row lies
+    /// inside the buffer does not finish with the factors swapped.)
     pub fn row_range(&self, y: i32) -> std::ops::Range<usize> {
-        let start = y as usize * self.geom.stride() + self.rect.left as usize * 4;
+        let start = self.geom.stride() * y as usize + self.rect.left as usize * 4;
         start..start + self.rect.width() as usize * 4
     }
     pub fn rows(&self) -> std::ops::Range<i32> {
@@ -498,5 +502,215 @@ mod tests {
         assert_eq!(d.union().unwrap().rect(), Rect::new(0, 0, 70, 90));
         d.collapse_to(g.whole());
         assert_eq!(d.len(), 1);
+    }
+}
+
+/// Proofs for `cargo kani` (docs/testing.md): each holds for every input, not
+/// only for the values the unit tests picked.
+///
+/// Assumed throughout: desktop coordinates lie within -32768 ..= 32767 (see
+/// `any_geometry`), and `usize` is 64 bits wide (the host Kani runs on).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const COORD: std::ops::RangeInclusive<i32> = -32768..=32767;
+
+    pub(super) fn any_rect<S: Space>() -> Rect<S> {
+        Rect::new(kani::any(), kani::any(), kani::any(), kani::any())
+    }
+    pub(super) fn any_geometry() -> FbGeometry {
+        let a: Rect<Desktop> = any_rect();
+        kani::assume(COORD.contains(&a.left) && COORD.contains(&a.right));
+        kani::assume(COORD.contains(&a.top) && COORD.contains(&a.bottom));
+        let g = FbGeometry::of_area(a);
+        kani::assume(g.is_some());
+        g.unwrap()
+    }
+    fn assert_inside(i: &Inside, g: &FbGeometry) {
+        let r = i.rect();
+        assert!(!r.is_empty());
+        assert!(0 <= r.left && r.right <= g.width());
+        assert!(0 <= r.top && r.bottom <= g.height());
+    }
+
+    /// `clip` accepts any rect at all and yields only non-empty rects inside
+    /// the framebuffer; so does `whole`.
+    #[kani::proof]
+    fn clip_and_whole_yield_only_rects_inside_the_framebuffer() {
+        let g = any_geometry();
+        assert_inside(&g.whole(), &g);
+        if let Some(i) = g.clip(any_rect()) {
+            assert_inside(&i, &g);
+        }
+    }
+
+    /// Every row of an `Inside` is a non-empty byte range inside that row's
+    /// stride of a framebuffer-sized buffer (row `y` of the buffer is the bytes
+    /// y*stride .. (y+1)*stride).
+    #[kani::proof]
+    fn every_row_of_an_inside_lies_in_its_row_of_the_buffer() {
+        let g = any_geometry();
+        let Some(i) = g.clip(any_rect()) else { return };
+        let y: i32 = kani::any();
+        kani::assume(i.rows().contains(&y));
+        assert!(0 <= y && y < g.height());
+        let row_start = g.stride() * y as usize;
+        let range = i.row_range(y);
+        assert!(row_start <= range.start && range.start < range.end);
+        assert!(range.end <= row_start + g.stride());
+    }
+
+    /// What the pixel helpers rely on, for a framebuffer of any size: every
+    /// row of an `Inside` is a non-empty byte range inside a framebuffer-sized
+    /// buffer (`bytes`).
+    #[kani::proof]
+    fn every_row_of_an_inside_lies_in_the_buffer() {
+        let g = any_geometry();
+        let Some(i) = g.clip(any_rect()) else { return };
+        let y: i32 = kani::any();
+        kani::assume(i.rows().contains(&y));
+        let (stride, row, rows) = (g.stride(), y as usize, g.height() as usize);
+        assert!(row < rows && rows <= 0xFFFF && stride <= 0xFFFF * 4);
+        let range = i.row_range(y);
+        assert!(range.start < range.end);
+        assert!(range.end <= stride * row + stride);
+        assert_row_ends_within_rows(stride, row, rows);
+        assert!(range.end <= g.bytes());
+        // Reachable: the largest framebuffer, and a last row that ends
+        // exactly at the end of the buffer.
+        kani::cover!(g.width() == 65535 && g.height() == 65535);
+        kani::cover!(range.end == g.bytes() && g.area().left < 0 && y > 255);
+    }
+
+    /// Asserts stride * row + stride <= stride * rows. The caller has asserted
+    /// row < rows <= 0xFFFF and stride <= 0xFFFF * 4 (which is below 2^18).
+    ///
+    /// The solver cannot compare the two products as they stand (see
+    /// docs/testing.md), so this walks it through the long multiplication,
+    /// one bit of the stride at a time, lowest first. With `low` the bits
+    /// taken so far, the loop keeps p = low * row, h = low * rows and
+    /// end = p + low <= h; one more bit `d` adds d * row, d and d * rows.
+    /// Every assertion is small: one bit times a number, or sums regrouped.
+    /// After 18 bits `low` is the stride, and p and h are the two products.
+    ///
+    /// The last step relies on `stride * n` being computed by the solver in
+    /// this same order, the stride on the left: `row_range` and `bytes` are
+    /// written that way. With `row_range` writing `y * stride` the solver
+    /// did not finish in five minutes.
+    fn assert_row_ends_within_rows(stride: usize, row: usize, rows: usize) {
+        let (mut p, mut low, mut h) = (0usize, 0usize, 0usize);
+        let mut end = p + low;
+        let mut bit = 0;
+        while bit < 18 {
+            let d = stride & (1 << bit);
+            let (d_row, d_rows) = (d * row, d * rows);
+            assert!(d_row + d <= d_rows);
+            let (p2, low2, h2) = (p + d_row, low + d, h + d_rows);
+            let end2 = p2 + low2;
+            assert!(end2 == end + (d_row + d));
+            assert!(end2 <= h2);
+            (p, low, h, end) = (p2, low2, h2, end2);
+            bit += 1;
+        }
+        assert!(low == stride);
+        assert!(p == stride * row);
+        assert!(h == stride * rows);
+        assert!(stride * row + stride <= stride * rows);
+    }
+
+    /// `union` and `intersect` keep a rect inside, given that both sides
+    /// belong to the same framebuffer (`union` does not check that).
+    #[kani::proof]
+    fn union_and_intersect_stay_inside_the_same_framebuffer() {
+        let g = any_geometry();
+        let (Some(a), Some(b)) = (g.clip(any_rect()), g.clip(any_rect())) else {
+            return;
+        };
+        assert_inside(&a.union(&b), &g);
+        if let Some(c) = a.intersect(&any_rect()) {
+            assert_inside(&c, &g);
+        }
+    }
+
+    /// A clipped rect's source origin is the matching point of the output-local
+    /// rect it came from: the source rows `copy_clipped` reads lie inside that
+    /// rect, and the origin is not negative when the rect's is not.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_clipped_rect_reads_inside_the_local_rect_it_came_from() {
+        let g = any_geometry();
+        let output: Rect<Desktop> = any_rect();
+        kani::assume(COORD.contains(&output.left) && COORD.contains(&output.top));
+        let local: Rect<Local> = any_rect();
+        kani::assume(COORD.contains(&local.left) && COORD.contains(&local.right));
+        kani::assume(COORD.contains(&local.top) && COORD.contains(&local.bottom));
+
+        let clipped = clip_to_framebuffer(&[local], g.placement_of(output), &g);
+        assert!(clipped.len() <= 1);
+        if let Some(cr) = clipped.first() {
+            assert_inside(&cr.fb, &g);
+            let fb = cr.fb.rect();
+            assert!(local.left <= cr.src_x && cr.src_x + fb.width() <= local.right);
+            assert!(local.top <= cr.src_y && cr.src_y + fb.height() <= local.bottom);
+        }
+    }
+}
+
+/// "Every row of an `Inside` lies inside the buffer" a second time, by a
+/// different route than `proofs::every_row_of_an_inside_lies_in_the_buffer`:
+/// the multiplication step is a function contract proved by z3's integer-based
+/// bit-vector solver, where the other proof walks a SAT solver through the
+/// long multiplication. Neither depends on the other.
+///
+/// Needs more than plain `cargo kani` (docs/testing.md): the feature
+/// `proofs-extra`, `-Z function-contracts -Z stubbing`, and z3 started through
+/// `tools/z3-intblast`.
+#[cfg(all(kani, feature = "proofs-extra"))]
+mod z3_proofs {
+    use super::proofs::{any_geometry, any_rect};
+
+    /// The multiplication step: with a < b, row a ends at or before the end
+    /// of b rows of c bytes. The bounds are those of a framebuffer (height up
+    /// to 65535, stride up to 65535 * 4). It is stated for every order of the
+    /// factors, so that the proof below does not depend on how `row_range`
+    /// and `bytes` write their products.
+    ///
+    /// SAT solvers do not finish on this at 16 bits, so its proof,
+    /// `the_row_step_holds`, runs on z3 with integer-based bit-vector solving.
+    /// With plain z3 that proof does not finish either.
+    #[kani::requires(a < b && b <= 65535 && c <= 65535 * 4)]
+    #[kani::ensures(|_| a * c + c <= c * b && a * c + c <= b * c)]
+    #[kani::ensures(|_| c * a + c <= c * b && c * a + c <= b * c)]
+    fn row_step(a: usize, b: usize, c: usize) {}
+
+    #[kani::proof_for_contract(row_step)]
+    #[kani::solver(z3)]
+    fn the_row_step_holds() {
+        let (a, b, c): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
+        row_step(a, b, c);
+        // Reachable: the largest values the contract admits.
+        kani::cover!(a == 65534 && b == 65535 && c == 65535 * 4);
+    }
+
+    /// The whole statement for framebuffers of any size (coordinates as in
+    /// `any_geometry`). `row_step` is used through its contract: Kani checks
+    /// that its precondition holds at the call and only then lets the solver
+    /// use its postcondition, which `the_row_step_holds` proves.
+    #[kani::proof]
+    #[kani::stub_verified(row_step)]
+    fn every_row_of_an_inside_lies_in_the_buffer() {
+        let g = any_geometry();
+        let Some(i) = g.clip(any_rect()) else { return };
+        let y: i32 = kani::any();
+        kani::assume(i.rows().contains(&y));
+        row_step(y as usize, g.height() as usize, g.stride());
+        let range = i.row_range(y);
+        assert!(range.start < range.end);
+        assert!(range.end <= g.bytes());
+        // Reachable: the largest framebuffer, and a last row that ends
+        // exactly at the end of the buffer.
+        kani::cover!(g.width() == 65535 && g.height() == 65535);
+        kani::cover!(range.end == g.bytes() && g.area().left < 0 && y > 255);
     }
 }

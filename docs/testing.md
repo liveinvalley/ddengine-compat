@@ -5,6 +5,7 @@ How to check the DLL, and what counts as a pass. Results are recorded in [verifi
 | Level | What | Where | Needs |
 |---|---|---|---|
 | L0 Build and unit tests | Both crates build; the portable logic passes its unit tests; clippy is clean | Any host, CI | A Rust toolchain |
+| L0 Proofs | The Kani proofs of the portable logic hold ([§1.1](#11-proofs)) | Linux, CI | Kani; z3 for one set |
 | L1 Exports | The DLL exports the seven functions | Any host, CI | Python with `pefile` |
 | L2 The DLL alone | `ddtest` drives the DLL the way winvnc does | A real Windows session, as SYSTEM | The DLL and `ddtest` |
 | L3 Inside winvnc | Operations checked in a viewer, with the logs | A real machine with UltraVNC as a service | A viewer on another PC |
@@ -35,6 +36,51 @@ On Linux, macOS or in the dev container ([devcontainer.md](devcontainer.md)):
 - `cargo test` on Windows runs the unit tests with the Windows modules compiled in. On other hosts only the portable modules are built.
 - `check_exports.py` exits with 0 when all seven (`StartW8`, `StartW8V2`, `StopW8`, `LockW8`, `UnlockW8`, `ShowCursorW8`, `HideCursorW8`) are present.
 - The cross-built files in `out/` are for checking. They are not the released binaries ([F-18](findings.md)).
+
+### 1.1 Proofs
+
+Some properties of the portable modules are proved with [Kani](https://model-checking.github.io/kani/), a model checker for Rust. A unit test checks the values it was given; a proof checks every value the inputs can take.
+
+```
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup    # once
+./scripts/proofs.sh              # all three sets below
+cargo kani -p ddengine           # the first set only: needs nothing but Kani
+```
+
+The proofs sit next to the code, in `#[cfg(kani)]` modules at the end of `ring.rs`, `geometry.rs` and `deadline.rs`. They are not part of `cargo test` or `build-cross.sh`; CI runs them in their own job. The times below are from one machine (aarch64, Kani 0.68.0); small changes to a proof have moved them by a factor of two. There are three sets, because two of them need more than Kani alone:
+
+| Set | Modules | Needs | Time, memory |
+|---|---|---|---|
+| `base` | `*::proofs` | Kani | 2.5 minutes, 0.4 GB (the row proof is 1.5 minutes of it) |
+| `z3` | `geometry::z3_proofs` | The feature `proofs-extra`, Kani's unstable function contracts and stubbing, z3 5.4.1 started through `tools/z3-intblast` | 30 seconds, 0.2 GB |
+| `arrays` | `ring::wide_proofs` | The feature `proofs-extra`, CBMC's array theory (an unstable Kani option) | 40 seconds, 1.5 GB |
+
+What is proved:
+
+| Module | Statement | Set | Assumed |
+|---|---|---|---|
+| `ring` | For any value of the counter, the next index is 1 to 1999, never 0; a valid counter advances by one and 1999 wraps to 1 | `base` | Nothing |
+| `ring` | `publish`, writing two records into a real change buffer, for any value of the counter: no index is out of range, index 0 is not written, the published counter is 1 to 1999; from a valid counter the two records are where the contract's rule puts them | `base` | Two fixed rects, a new ring |
+| `ring` | One call of `publish` on a ring in any state (any counter, any unread count, winvnc idle or not), with one or two pending rects of any content: the rects are written in order, or one full-screen record once the unread count would pass 1000; the unread count becomes what it was (0 if idle) plus the records written; the records are where the contract's rule puts them and the counter names the last one; no other slot of the buffer changes, slot 0 included | `arrays` | Unread count below 2^32 - 1 ([KI-13](known-issues.md)); a buffer that is zero except for one arbitrary slot; desktop coordinates within -32768 to 32767 |
+| `geometry` | `clip` and `whole` yield only non-empty rects inside the framebuffer; `union` and `intersect` keep them inside; a clipped rect reads inside the output-local rect it came from | `base` | Desktop coordinates, and the output-local rect, within -32768 to 32767; for `union`, both rects from the same framebuffer |
+| `geometry` | Every row of such a rect is a non-empty byte range inside a framebuffer-sized buffer (`bytes`), for a framebuffer of any size | `base`, and again in `z3` | Desktop coordinates within -32768 to 32767 (width and height up to 65535); a 64-bit `usize` |
+| `deadline` | A deadline is due exactly from its delay on, across the wrap of the tick counter; the backoff stays at or below its cap | `base` | The deadline is checked within 2^31 ms (24.8 days) of it |
+
+The row statement is proved twice. The two proofs share the statement and the way a framebuffer and a rect are generated; they differ in how the hard step is proved. That step is a comparison of two products (row × stride against height × stride), which a SAT solver does not finish on at 16 bits. In `base`, the proof walks the solver through the long multiplication, one bit of the stride at a time. In `z3`, the step is a function contract that z3 proves with integer arithmetic, in a fraction of a second.
+
+What to know when changing the code:
+
+- **A proof that has stopped working usually hangs instead of failing.** `scripts/proofs.sh` and the CI job run under time limits for that reason.
+- The `base` row proof depends on the order of the factors: `row_range` and `bytes` both write the stride first. With either one swapped it does not finish. The `z3` proof still passes with `bytes` swapped, but slowly (4 minutes instead of 16 seconds).
+- The `z3` proof does not finish on plain z3; it needs the options the wrapper in `tools/z3-intblast` adds.
+- The `arrays` proofs do not finish without the array option. The option is given to them alone: on an earlier form of another proof it reported a failure that was not one.
+
+What the proofs do not say:
+
+- `publish` is proved one call at a time, for one or two pending rects. Three or more rects, the path that replaces more than 200 pending rects by their union, and the value 200 itself are covered only by the unit tests.
+- Nothing about two threads: Kani treats the atomic store and the fences as ordinary sequential steps. That the records are visible before the counter, and anything about winvnc reading at the same time ([KI-10](known-issues.md)), is not proved.
+- They run on a 64-bit host. The 32-bit DLL's `usize` arithmetic is not covered.
+- The three sets rest on different things: `base` on Kani and its SAT solver; `z3` also on z3's integer-based solver and on Kani's contract mechanism; `arrays` also on CBMC's array theory.
 
 The unit tests cover the portable modules only. The Windows modules, where the defects that matter would be, are covered by L2 and L3. All unit tests passing says nothing about them.
 

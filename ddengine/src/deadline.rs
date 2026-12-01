@@ -123,3 +123,39 @@ mod tests {
         assert!(Tick(0x30).elapsed(Some(Tick(0xFFFF_FFF0)), 0x40));
     }
 }
+
+/// Proofs for `cargo kani` (docs/testing.md): each holds for every input, not
+/// only for the values the unit tests picked.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A deadline is due exactly from its delay on, across the wrap of the
+    /// tick counter, as long as it is checked within half the counter's range
+    /// (2^31 ms, 24.8 days) of the deadline.
+    #[kani::proof]
+    fn a_deadline_is_due_exactly_from_its_delay_on() {
+        let now = Tick(kani::any());
+        let (delay, waited): (u32, u32) = (kani::any(), kani::any());
+        kani::assume(waited.abs_diff(delay) < 1 << 31);
+        let d = Deadline::after(now, delay);
+        assert_eq!(d.due(now.plus(waited)), waited >= delay);
+    }
+
+    #[kani::proof]
+    fn since_gives_back_what_plus_added() {
+        let now = Tick(kani::any());
+        let ms: u32 = kani::any();
+        assert_eq!(now.plus(ms).since(now), ms);
+        assert_eq!(now.plus(ms).elapsed(Some(now), ms), true);
+    }
+
+    /// The backoff never exceeds the cap and never shrinks below it.
+    #[kani::proof]
+    fn backoff_stays_at_or_below_the_cap_and_does_not_shrink() {
+        let (cur, max): (u32, u32) = (kani::any(), kani::any());
+        let next = next_backoff(cur, max);
+        assert!(next <= max);
+        assert!(next >= cur.min(max));
+    }
+}
