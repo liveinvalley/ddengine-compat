@@ -44,10 +44,13 @@ impl Tick {
         self.0.wrapping_sub(other.0) < 0x8000_0000
     }
     /// true when at least `ms` have passed since `earlier`, or there is no earlier.
-    // Not verified: Verus does not reason about the closure in `is_none_or`.
-    #[verus_verify(external)]
+    /// (`match`, not `Option::is_none_or` with a closure: Verus reads this.)
+    #[verus_spec(r => ensures r == has_elapsed(self, earlier, ms))]
     pub fn elapsed(self, earlier: Option<Tick>, ms: u32) -> bool {
-        earlier.is_none_or(|e| self.since(e) >= ms)
+        match earlier {
+            None => true,
+            Some(e) => self.since(e) >= ms,
+        }
     }
 }
 
@@ -105,6 +108,23 @@ proof fn a_deadline_is_due_exactly_from_its_delay_on(now: Tick, delay: u32, wait
     ensures
         is_due(Deadline::At(Tick(now.0.wrapping_add(delay))), Tick(now.0.wrapping_add(waited)))
             == (waited >= delay),
+{
+}
+
+/// What `Tick::elapsed` returns.
+pub open spec fn has_elapsed(now: Tick, earlier: Option<Tick>, ms: u32) -> bool {
+    match earlier {
+        None => true,
+        Some(e) => now.0.wrapping_sub(e.0) >= ms,
+    }
+}
+
+/// `elapsed` is exact for any wait shorter than the counter's whole range
+/// (2^32 ms, 49.7 days), across its wrap: from `now`, `waited` ms later,
+/// `ms` have elapsed exactly when `waited >= ms`.
+proof fn elapsed_is_exact_across_the_wrap(now: Tick, waited: u32, ms: u32)
+    ensures
+        has_elapsed(Tick(now.0.wrapping_add(waited)), Some(now), ms) == (waited >= ms),
 {
 }
 
