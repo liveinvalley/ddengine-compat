@@ -68,10 +68,10 @@ fn pin_self() {
 
 fn stop_current(api: &mut Option<Running>) {
     SLOT.exchange(None);
-    if let Some(r) = api.take() {
-        if let Stopped::Leaked = r.stop() {
-            pin_self();
-        }
+    if let Some(r) = api.take()
+        && let Stopped::Leaked = r.stop()
+    {
+        pin_self();
     }
 }
 

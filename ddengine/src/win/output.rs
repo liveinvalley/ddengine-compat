@@ -313,11 +313,12 @@ impl DxgiDup {
         // Some drivers hand out an all-black first frame right after a desktop
         // switch. Keep the GDI fill instead of overwriting it (bounded retries,
         // so a genuinely black screen is still accepted).
-        if let FrameState::AwaitingFirst { black_skips } = &mut self.state {
-            if *black_skips < MAX_BLACK_SKIPS && mapped.looks_black() {
-                *black_skips += 1;
-                return done(Ok(()));
-            }
+        if let FrameState::AwaitingFirst { black_skips } = &mut self.state
+            && *black_skips < MAX_BLACK_SKIPS
+            && mapped.looks_black()
+        {
+            *black_skips += 1;
+            return done(Ok(()));
         }
 
         let at = fb.placement_of(desk);
