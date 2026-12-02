@@ -11,7 +11,9 @@ members = ["ddengine", "ddtest"]
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+# The oldest Rust that builds the workspace: what the dependencies need
+# (parking_lot 0.13 asks for 1.95). CI builds with exactly this version.
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 publish = false
 

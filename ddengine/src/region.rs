@@ -59,7 +59,7 @@ impl Region {
     /// The region seen as a `ChangesBuf`; `None` when it is shorter than one
     /// or not aligned for one.
     pub fn as_changes_buf(&self) -> Option<NonNull<ChangesBuf>> {
-        let aligned = self.base.as_ptr() as usize % align_of::<ChangesBuf>() == 0;
+        let aligned = (self.base.as_ptr() as usize).is_multiple_of(align_of::<ChangesBuf>());
         if self.len < size_of::<ChangesBuf>() || !aligned {
             return None;
         }

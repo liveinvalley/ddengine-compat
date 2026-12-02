@@ -28,6 +28,6 @@
   },
   "remoteUser": "vscode",
   "remoteEnv": {
-    "PATH": "${containerEnv:HOME}/.venv/bin:${containerEnv:PATH}"
+    "PATH": "/home/vscode/.venv/bin:/home/vscode/tools/verus:${containerEnv:PATH}"
   }
 }

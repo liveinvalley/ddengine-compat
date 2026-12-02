@@ -6,8 +6,7 @@
 # Runs the Kani proofs of what the Verus proofs trust (docs/testing.md §1.2):
 # `cargo kani -p ddengine` under a time limit.
 #
-# Needs: Kani 0.68.0 (cargo install --locked kani-verifier --version 0.68.0 &&
-# cargo kani setup).
+# Needs: Kani at the pinned version: scripts/install-proof-tools.sh kani.
 #
 # A proof that has stopped working may not fail but stop finishing instead.
 # Hence the time limit (DD_KANI_TIMEOUT, seconds), far above what the proofs

@@ -11,6 +11,7 @@ At release time, the section whose heading matches the tag (`## [X.Y.Z]`) become
   - Coordinates from Windows that would leave the 32-bit range are saturated instead of overflowing. They are then outside the framebuffer and are dropped as before.
   - A changed rect that belongs to another framebuffer makes the whole screen dirty. The engine has one framebuffer, so this does not happen.
   - A changed rect that DXGI reports outside the captured frame is skipped, with a line in the log, instead of stopping the capture thread with a panic. A GDI capture whose buffer is smaller than the framebuffer fails the same way. Neither should happen.
+- Building from source needs Rust 1.95 or later. `Cargo.toml` said 1.85, but a dependency (`parking_lot` 0.13) already needed 1.95; CI now builds with the declared version. The released DLLs are not affected.
 
 ### Fixed
 - The view of the change ring is mapped with its length, and the real size of both views is checked (`VirtualQuery`). Before, the change ring's view took whatever size the mapping had: a mapping of that name that already existed with a smaller size (Windows then hands back the existing one) would have been written past its end. `StartW8V2` now fails instead, with a line in the log. The length checked is kept with the address from then on (`Region`), and every write to the shared framebuffer is checked against it.

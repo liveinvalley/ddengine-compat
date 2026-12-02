@@ -42,8 +42,7 @@ On Linux, macOS or in the dev container ([devcontainer.md](devcontainer.md)):
 Some properties of the portable modules are proved with [Verus](https://github.com/verus-lang/verus), a verifier for Rust: the code carries pre- and postconditions and loop invariants, and an SMT solver (Z3) proves that they hold. A unit test checks the values it was given; a proof covers every value the inputs can take, and every number of loop iterations.
 
 ```
-# once: unpack a Verus release (the one in .github/workflows/ci.yml, VERUS_VERSION),
-# put it on PATH, and install the Rust toolchain `verus --version` names
+./scripts/install-proof-tools.sh verus    # once: the pinned release and its Rust toolchain
 ./scripts/verus.sh       # cargo verus focus in ddengine, under a time limit
 ```
 
@@ -72,7 +71,7 @@ What to know when changing the code:
 - Inside a verified function, Verus checks every arithmetic operation for overflow and every index for range. Code it cannot reason about is marked `#[verus_verify(external_body)]`: the body is trusted, the signature and `requires` are used. These are the four functions of `ring` that touch the shared memory through raw pointers (`write_at`, `slot`, `store_counter`, `counter_atomic`), whose bodies Kani proves instead ([§1.2](#12-kani-proofs-of-what-verus-trusts)), and `RingMemory::buf`, whose implementations hand out that memory (the DLL's is `Region::init_changes_buf`, proved by Kani too). `write_record` itself is verified: it makes the record (`blit_record`), takes its place (`slot`) and writes it (`write_at`, which is only `ptr::write`). Nothing in the portable modules is marked `#[verus_verify(external)]` (not seen by Verus at all): prefer `external_body`, which keeps the function's signature and callers under Verus. `counter` and `load_counter` are verified: `vstd` specifies the std atomics, so only making the atomic from the raw pointer (`counter_atomic`) is trusted.
 - One fact about std is trusted: what `std::mem::replace` does, stated with `assume_specification` in `std_specs.rs` (`vstd` has no specification for it). `Dirty` uses it to move its vector out and back in, because Verus does not let a call that may unwind (`Vec::push`) hold a `&mut` to a field of a type with a type invariant.
 - Some code is written the way Verus reads it: `match` instead of `Option::map` with a closure (with `#[allow(clippy::manual_map)]`), comparisons instead of `RangeInclusive::contains` in `is_coord` (with `#[allow(clippy::manual_range_contains)]`), `match` instead of `Option::is_none_or` in `Tick::elapsed`, `while` loops instead of iterator chains in `Dirty::union` and `clip_to_framebuffer`, the comparison with 2^31 in `Tick::reached` instead of a cast to `i32`. `Rect::_space` is public because Verus treats a struct with a private field as opaque outside its module. The three coordinate markers, empty enums, are declared to Verus as opaque types.
-- Verus fixes its own Rust toolchain (1.100.0 for the release used). The crate itself still builds with any toolchain that builds `vstd` (1.95 did; 1.85 does not, but neither does `parking_lot` 0.13).
+- Verus fixes its own Rust toolchain (1.100.0 for the release used). The crate itself builds from the `rust-version` of `Cargo.toml` on (1.95, which `parking_lot` 0.13 needs and which builds `vstd`); CI checks that version.
 
 What the proofs do not say:
 
@@ -86,7 +85,7 @@ What the proofs do not say:
 Verus trusts two kinds of things: the bodies it is told not to check (`#[verus_verify(external_body)]`), and the specifications it is told to assume (`assume_specification`). Where these can be run on a 64-bit host, [Kani](https://model-checking.github.io/kani/), a bounded model checker, checks them instead. Today that is the change ring's raw-pointer write and its atomic counter, the specification of `std::mem::replace`, and `region.rs`: the module that holds the memory mapped from Windows with its length, all raw pointers, which Verus does not read at all. Kani is used for nothing else: what Verus proves is not proved again.
 
 ```
-cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup    # once
+./scripts/install-proof-tools.sh kani     # once: the pinned version
 ./scripts/kani.sh        # cargo kani -p ddengine, under a time limit
 ```
 

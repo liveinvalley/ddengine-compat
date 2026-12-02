@@ -372,10 +372,8 @@ impl Canvas {
         if let Some(old) = self.overlay.erase(&mut locked, &self.clean) {
             self.pending.mark(old);
         }
-        if want {
-            if let Some(c) = self.overlay.draw(&mut locked, &p.ci) {
-                self.pending.mark(c);
-            }
+        if want && let Some(c) = self.overlay.draw(&mut locked, &p.ci) {
+            self.pending.mark(c);
         }
     }
 
@@ -494,10 +492,10 @@ fn run(seed: Seed) {
         let now = Tick::now();
         st.follow_input_desktop(now, &mut last_desk_check);
         st.check_geometry(now, &mut last_geom_check);
-        if let Duplications::Recreate { at, .. } = st.dups {
-            if at.due(now) {
-                st.create_duplications(); // schedules its own retry on failure
-            }
+        if let Duplications::Recreate { at, .. } = st.dups
+            && at.due(now)
+        {
+            st.create_duplications(); // schedules its own retry on failure
         }
         // full GDI refresh after a switch / failure, until it succeeds
         if st.need_gdi_full && st.gdi_capture(&geom.whole(), GdiMode::Overwrite) {

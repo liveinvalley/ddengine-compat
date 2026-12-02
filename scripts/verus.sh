@@ -6,15 +6,25 @@
 # Runs the Verus proofs written into the portable modules (docs/testing.md
 # §1.1): `cargo verus focus` in ddengine.
 #
-# Needs: a Verus release (https://github.com/verus-lang/verus/releases), with
-# `verus` and `cargo-verus` on PATH, and the Rust toolchain that release names
-# (`verus --version` says which). CI uses VERUS_VERSION in .github/workflows/ci.yml.
+# Needs: Verus at the pinned version, with the Rust toolchain its release
+# names: scripts/install-proof-tools.sh verus. `verus` and `cargo-verus` are
+# taken from PATH, or from where that script puts them ($DD_TOOLS_DIR/verus,
+# default ~/tools/verus).
 #
 # Verus reports a proof it cannot finish as a failure, but a time limit
 # (DD_VERUS_TIMEOUT, seconds) guards against a solver that does not stop.
 set -euo pipefail
 cd "$(dirname "$0")/../ddengine"
 LIMIT="${DD_VERUS_TIMEOUT:-900}"
+
+VERUS_DIR="${DD_TOOLS_DIR:-$HOME/tools}/verus"
+if ! command -v cargo-verus >/dev/null && [ -x "$VERUS_DIR/cargo-verus" ]; then
+  PATH="$VERUS_DIR:$PATH"
+fi
+if ! command -v cargo-verus >/dev/null; then
+  echo "verus: cargo-verus not found; run scripts/install-proof-tools.sh verus" >&2
+  exit 1
+fi
 
 TIMEOUT=()
 if command -v timeout >/dev/null; then TIMEOUT=(timeout -k 10 "$LIMIT")
