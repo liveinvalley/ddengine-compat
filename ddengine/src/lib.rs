@@ -11,6 +11,9 @@
 //! Windows modules (`win`): shared session, desktop, gdi, cursor overlay,
 //! capture output (DXGI), engine, and the seven exports with DllMain.
 
+// Verus (docs/testing.md §1.1) reads loop invariants from attributes on
+// `while`; under Verus only, which builds with its own toolchain.
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 #![deny(unsafe_op_in_unsafe_fn)]
 // Every unsafe block and impl carries a `// SAFETY:` comment saying why it is
 // sound; the lint keeps that from being forgotten.

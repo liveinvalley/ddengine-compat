@@ -12,10 +12,14 @@
 
 #![forbid(unsafe_code)]
 
+use vstd::prelude::*;
+
 /// Number of slots in the change ring; valid indices are 1 .. MAX_CHANGES_BUF-1.
+#[verus_verify]
 pub const MAX_CHANGES_BUF: u32 = 2000;
 
 /// Record types understood by winvnc (`ChangesRecord::kind`).
+#[verus_verify]
 #[allow(dead_code)]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +35,7 @@ pub enum RecordType {
 }
 
 /// `RECT` as laid out in the shared memory.
+#[verus_verify]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AbiRect {
@@ -41,6 +46,7 @@ pub struct AbiRect {
 }
 
 /// `POINT` as laid out in the shared memory.
+#[verus_verify]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AbiPoint {
@@ -48,6 +54,7 @@ pub struct AbiPoint {
     pub y: i32,
 }
 
+#[verus_verify]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChangesRecord {
@@ -56,6 +63,8 @@ pub struct ChangesRecord {
     pub point: AbiPoint,
 }
 
+// Opaque to Verus: only `ring`'s unverified code (proved by Kani) touches it.
+#[verus_verify(external_body)]
 #[repr(C)]
 pub struct ChangesBuf {
     pub counter: u32,

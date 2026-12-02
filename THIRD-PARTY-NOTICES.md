@@ -10,7 +10,7 @@ cargo tree --target x86_64-pc-windows-msvc -e normal --prefix none
 
 ## 1. Linked into the released binaries
 
-These Rust crates are compiled into `ddengine64.dll` / `ddengine.dll`. `ddtest64.exe` / `ddtest32.exe` link the `windows` crates only. All of them are offered under "MIT OR Apache-2.0"; they are used here under the MIT license, whose text is in section 3.
+These Rust crates are compiled into `ddengine64.dll` / `ddengine.dll`. `ddtest64.exe` / `ddtest32.exe` link the `windows` crates only. All of them are offered under "MIT OR Apache-2.0" and used here under the MIT license, except `vstd` and `verus_builtin`, which are MIT only; the text of the MIT license is in section 3. (`vstd` and `verus_builtin` carry the Verus proofs; their proof code is erased when the DLL is built, so nothing of them runs in it.)
 
 | Crate | Version | Copyright notice |
 |---|---|---|
@@ -19,6 +19,8 @@ These Rust crates are compiled into `ddengine64.dll` / `ddengine.dll`. `ddtest64
 | parking_lot_core | 0.10.0 | Copyright (c) 2016 The Rust Project Developers |
 | scopeguard | 1.2.0 | Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
 | smallvec | 1.16.4 | Copyright (c) 2018 The Servo Project Developers |
+| verus_builtin | 0.0.0-2026-11-22-0344 | Copyright (c) 2021 The Verus Contributors |
+| vstd | 0.0.0-2026-11-29-0413 | Copyright (c) 2021 The Verus Contributors |
 | windows | 0.62.2 | Copyright (c) Microsoft Corporation. |
 | windows-collections | 0.3.2 | Copyright (c) Microsoft Corporation. |
 | windows-core | 0.62.2 | Copyright (c) Microsoft Corporation. |
@@ -33,7 +35,7 @@ The binaries also contain the Rust standard library (MIT OR Apache-2.0, Copyrigh
 
 ## 2. Used at build time only (not part of any binary)
 
-Procedural-macro crates that run inside the compiler: proc-macro2, quote, syn, unicode-ident, windows-implement, windows-interface. All are MIT OR Apache-2.0 (unicode-ident additionally Unicode-3.0 for its data tables).
+Procedural-macro crates that run inside the compiler, and the crates they use: convert_case, equivalent, hashbrown, indexmap, proc-macro2, quote, syn, synstructure, unicode-ident, verus_builtin_macros, verus_prettyplease, verus_state_machines_macros, verus_syn, windows-implement, windows-interface. All are MIT OR Apache-2.0 (unicode-ident additionally Unicode-3.0 for its data tables), except convert_case, synstructure, verus_builtin_macros and verus_state_machines_macros, which are MIT.
 
 ## 3. MIT License
 

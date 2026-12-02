@@ -15,6 +15,7 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+vstd = "=0.0.0-2026-11-29-0413"
 parking_lot = { version = "0.13", features = ["arc_lock"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -36,3 +37,10 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[package.metadata.verus]
+verify = true
+
+# `verus!` expands to `cfg(verus_keep_ghost)` checks; plain cargo does not set it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)', 'cfg(verus_verify_core)', 'cfg(verus_only)', 'cfg(kani)'] }

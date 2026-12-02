@@ -19,39 +19,53 @@
 
 #![forbid(unsafe_code)]
 
+use vstd::prelude::*;
+
 /// A reading of the 32-bit millisecond tick counter.
+#[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tick(pub u32);
 
+#[verus_verify]
 impl Tick {
     /// Milliseconds from `earlier` to `self` (wrap-safe for spans < 49.7 days).
+    #[verus_spec(r => ensures r == self.0.wrapping_sub(earlier.0))]
     pub fn since(self, earlier: Tick) -> u32 {
         self.0.wrapping_sub(earlier.0)
     }
+    #[verus_spec(r => ensures r.0 == self.0.wrapping_add(ms))]
     pub fn plus(self, ms: u32) -> Tick {
         Tick(self.0.wrapping_add(ms))
     }
-    /// true when `self` is at or after `other` (signed difference, wrap-safe).
+    /// true when `self` is at or after `other`: the wrapping difference is
+    /// less than half the counter's range (the sign bit is clear).
+    #[verus_spec(r => ensures r == (self.0.wrapping_sub(other.0) < 0x8000_0000))]
     pub fn reached(self, other: Tick) -> bool {
-        (self.0.wrapping_sub(other.0) as i32) >= 0
+        self.0.wrapping_sub(other.0) < 0x8000_0000
     }
     /// true when at least `ms` have passed since `earlier`, or there is no earlier.
+    // Not verified: Verus does not reason about the closure in `is_none_or`.
+    #[verus_verify(external)]
     pub fn elapsed(self, earlier: Option<Tick>, ms: u32) -> bool {
         earlier.is_none_or(|e| self.since(e) >= ms)
     }
 }
 
 /// A point in time to act at.
+#[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deadline {
     Now,
     At(Tick),
 }
 
+#[verus_verify]
 impl Deadline {
+    #[verus_spec(d => ensures d == Deadline::At(Tick(now.0.wrapping_add(delay_ms))))]
     pub fn after(now: Tick, delay_ms: u32) -> Deadline {
         Deadline::At(now.plus(delay_ms))
     }
+    #[verus_spec(r => ensures r == is_due(*self, now))]
     pub fn due(&self, now: Tick) -> bool {
         match *self {
             Deadline::Now => true,
@@ -62,9 +76,46 @@ impl Deadline {
 
 /// Next retry interval of an exponential backoff: doubled, capped at max_ms.
 /// The engine waits 1, 2, 4, 8, 16, 30, 30, ... s (docs/testing.md, the backoff item).
+#[verus_spec(r =>
+    ensures
+        r <= max_ms,
+        r >= if cur_ms <= max_ms { cur_ms } else { max_ms },
+)]
 pub fn next_backoff(cur_ms: u32, max_ms: u32) -> u32 {
     cur_ms.saturating_mul(2).min(max_ms)
 }
+
+// Specifications and proofs only: erased from a normal build.
+verus! {
+
+/// What `Deadline::due` returns.
+pub open spec fn is_due(d: Deadline, now: Tick) -> bool {
+    match d {
+        Deadline::Now => true,
+        Deadline::At(at) => now.0.wrapping_sub(at.0) < 0x8000_0000,
+    }
+}
+
+/// A deadline is due exactly from its delay on, across the wrap of the tick
+/// counter, as long as it is checked within half the counter's range
+/// (2^31 ms, 24.8 days) of the deadline.
+proof fn a_deadline_is_due_exactly_from_its_delay_on(now: Tick, delay: u32, waited: u32)
+    requires
+        (if waited >= delay { waited - delay } else { delay - waited }) < 0x8000_0000,
+    ensures
+        is_due(Deadline::At(Tick(now.0.wrapping_add(delay))), Tick(now.0.wrapping_add(waited)))
+            == (waited >= delay),
+{
+}
+
+/// `since` gives back what `plus` added.
+proof fn since_gives_back_what_plus_added(now: Tick, ms: u32)
+    ensures
+        now.0.wrapping_add(ms).wrapping_sub(now.0) == ms,
+{
+}
+
+} // verus!
 
 #[cfg(test)]
 mod tests {

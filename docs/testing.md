@@ -5,6 +5,7 @@ How to check the DLL, and what counts as a pass. Results are recorded in [verifi
 | Level | What | Where | Needs |
 |---|---|---|---|
 | L0 Build and unit tests | Both crates build; the portable logic passes its unit tests; clippy is clean | Any host, CI | A Rust toolchain |
+| L0 Proofs | The Verus proofs of the portable logic ([§1.1](#11-proofs)) and the Kani proofs of what they trust ([§1.2](#12-kani-proofs-of-what-verus-trusts)) hold | Verus: any host; Kani: Linux, macOS. CI | Verus, Kani |
 | L1 Exports | The DLL exports the seven functions | Any host, CI | Python with `pefile` |
 | L2 The DLL alone | `ddtest` drives the DLL the way winvnc does | A real Windows session, as SYSTEM | The DLL and `ddtest` |
 | L3 Inside winvnc | Operations checked in a viewer, with the logs | A real machine with UltraVNC as a service | A viewer on another PC |
@@ -35,6 +36,81 @@ On Linux, macOS or in the dev container ([devcontainer.md](devcontainer.md)):
 - `cargo test` on Windows runs the unit tests with the Windows modules compiled in. On other hosts only the portable modules are built.
 - `check_exports.py` exits with 0 when all seven (`StartW8`, `StartW8V2`, `StopW8`, `LockW8`, `UnlockW8`, `ShowCursorW8`, `HideCursorW8`) are present.
 - The cross-built files in `out/` are for checking. They are not the released binaries ([F-18](findings.md)).
+
+### 1.1 Proofs
+
+Some properties of the portable modules are proved with [Verus](https://github.com/verus-lang/verus), a verifier for Rust: the code carries pre- and postconditions and loop invariants, and an SMT solver (Z3) proves that they hold. A unit test checks the values it was given; a proof covers every value the inputs can take, and every number of loop iterations.
+
+```
+# once: unpack a Verus release (the one in .github/workflows/ci.yml, VERUS_VERSION),
+# put it on PATH, and install the Rust toolchain `verus --version` names
+./scripts/verus.sh       # cargo verus focus in ddengine, under a time limit
+```
+
+CI runs the same in its `verus` job. All of it took 25 to 30 seconds and 0.9 GB on one machine (aarch64, Verus 0.2026.11.29.f823b28), most of it in checking `vstd`.
+
+**How the specifications are written.** In `deadline.rs`, `geometry.rs` and `ring.rs` (and the constant and record types of `abi.rs` they use), as attributes on ordinary Rust:
+
+- `#[verus_verify]` on the types, impls and functions Verus is to check; anything without it is not checked.
+- `#[verus_spec(...)]` on a function: its `requires` / `ensures`.
+- Loop invariants as `#[cfg_attr(verus_only, verus_spec(invariant ...))]` on the `while`. Stable Rust does not accept an attribute macro there, so it is present only when Verus builds the crate (`lib.rs` enables the feature it needs in that build only).
+- `proof! { ... }` and `proof_decl! { ... }` for hints and ghost variables inside a function.
+- The specification functions, type invariants and lemmas, which have no Rust form, in one `verus! { ... }` block at the end of each module.
+
+A normal `cargo build` erases all of it: the code stays plain Rust, formatted by `rustfmt`, and nothing of Verus runs in the DLL. This needs `vstd` as a dependency of `ddengine`, and `[package.metadata.verus] verify = true` in its `Cargo.toml`.
+
+| Module | What is proved | Assumed |
+|---|---|---|
+| `deadline` | A deadline is due exactly from its delay on, across the wrap of the tick counter; `since` gives back what `plus` added; the backoff stays at or below its cap and does not shrink | The deadline is checked within 2^31 ms (24.8 days) of it |
+| `geometry` | No arithmetic overflows and no index is out of range in the verified functions. Every `Inside` (from `clip`, `whole`, `union`, `intersect`) is non-empty and inside its framebuffer: a type invariant, checked wherever a verified function makes one. Every row of an `Inside` is a non-empty byte range inside its row of the buffer and inside a framebuffer-sized buffer. `clip_to_framebuffer`, for any number of rects: each result reads inside the output-local rect it came from. For a 32-bit and a 64-bit `usize` alike | Desktop coordinates within -32768 to 32767 (`FbGeometry::of_area`); the framebuffer's size fits in `usize` (`bytes`, `row_range`), which follows on 64 bits (`lemma_fits_on_64_bits`) but not on 32 ([KI-14](known-issues.md)); for `union`, both rects from the same framebuffer |
+| `ring` | One call of `publish`, on a ring in any state (any counter, any unread count, winvnc idle or not), with any number of pending rects: every record is written to an index 1 to 1999, never 0 (the `requires` of `write_record`, which holds the `unsafe` write); the records go to distinct indices, in the order of the contract's rule; each record is a blit of its rect with a zero point (`blit_record`); the published counter is 1 to 1999 (`store_counter`); at most 200 records are written; the next index is valid for any counter | The two sums of [KI-13](known-issues.md) do not overflow; all pending rects belong to one framebuffer |
+
+What to know when changing the code:
+
+- **A proof that no longer holds fails, with the line of the condition it could not prove.** It does not hang. `scripts/verus.sh` still runs under a time limit.
+- **The `requires` of a function are proved only where verified code calls it.** The Windows modules are not verified, so the assumptions in the table are not checked where `win/` calls `of_area`, `bytes`, `Inside::union` or `publish`. They are the same assumptions the code made before; the proofs make them explicit.
+- Inside a verified function, Verus checks every arithmetic operation for overflow and every index for range. Code it cannot reason about is marked `#[verus_verify(external)]` (not checked: `Tick::elapsed` and `Dirty::iter`, which use closures and iterators) or `#[verus_verify(external_body)]` (the body is trusted, the signature and `requires` are used: the raw-pointer write and the atomic counter in `ring`, whose bodies Kani proves instead, [§1.2](#12-kani-proofs-of-what-verus-trusts)).
+- Some code is written the way Verus reads it: `match` instead of `Option::map` with a closure (with `#[allow(clippy::manual_map)]`), `while` loops instead of iterator chains in `Dirty::union` and `clip_to_framebuffer`, the comparison with 2^31 in `Tick::reached` instead of a cast to `i32`. `Rect::_space` is public because Verus treats a struct with a private field as opaque outside its module. The three coordinate markers, empty enums, are declared to Verus as opaque types.
+- Verus fixes its own Rust toolchain (1.100.0 for the release used). The crate itself still builds with any toolchain that builds `vstd` (1.95 did; 1.85 does not, but neither does `parking_lot` 0.13).
+
+What the proofs do not say:
+
+- Nothing about two threads: the write of a record and the store of the counter are trusted by Verus and proved by Kani only as sequential steps (§1.2). That the records are visible before the counter, and anything about winvnc reading at the same time ([KI-10](known-issues.md)), is not proved.
+- `publish` is proved for one call; that the unread count stays right over several calls is covered only by the unit tests.
+- The pixel loops (`copy_rows`, `copy_clipped`, `diff_tiles`) and the Windows modules are not verified.
+
+### 1.2 Kani proofs of what Verus trusts
+
+Verus trusts the bodies it is told not to check (`#[verus_verify(external_body)]`). Where such a body can be run on a 64-bit host, [Kani](https://model-checking.github.io/kani/), a bounded model checker, proves it instead. Today that is the change ring's raw-pointer write and its counter.
+
+```
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup    # once
+./scripts/kani.sh        # cargo kani -p ddengine, under a time limit
+```
+
+CI runs the same in its `kani` job. The three proofs take under a second each; with the build, about a minute (aarch64, Kani 0.68.0).
+
+The proofs are in a `#[cfg(kani)] mod proofs` at the end of `ring.rs`. The rule that joins them to the Verus proofs: **each proof of a trusted function assumes exactly that function's `requires`, written as the same expression** (`kani::assume(1 <= index && index < MAX_CHANGES_BUF)` for `requires 1 <= index < MAX_CHANGES_BUF`). Nothing checks this mechanically; a change to a `requires` must change the proof with it. The trusted functions have no `ensures`; if one gets one, its proof must assert it.
+
+| Function | What is proved | Assumed |
+|---|---|---|
+| `slot` | For any valid index: the address of record `index` in the buffer, record-sized and aligned, after the counter and slot 0, inside the buffer, and apart from every other slot | The `requires` of `write_record` |
+| `write_record` | Its write is valid: in bounds, aligned, to live memory | The `requires` of `write_record` |
+| `store_counter`, `load_counter` | Valid accesses; the counter reads back as stored | The `requires` of `store_counter` |
+
+Together with Verus (the index of each record, and `blit_record`), this says which record lands in which slot and that nothing else in the buffer changes. That last part is a deduction, not a check: the slots do not overlap, and `ptr::write` writes exactly one record.
+
+What to know when changing the code:
+
+- `write_record` is split for the proof: `blit_record` (safe code, proved by Verus) and `slot` (the address, proved by Kani). Proving the same by reading the buffer back after the write, at any index, took the solver 80 to 230 seconds: every read from a 56 KB buffer at an unknown index is a case split over all of it. Comparing addresses takes under a second.
+- **A Kani proof that has stopped working may hang instead of failing.** `scripts/kani.sh` and the CI job run under time limits for that reason.
+- Kani runs on the host, so these proofs hold for a 64-bit `usize` only.
+- Kani builds `vstd` and the Verus attributes with its own nightly toolchain; that works, but is one more toolchain to keep in step (three in all: the normal one, Verus's, Kani's). Its build prints two warnings that the other toolchains do not (a trailing semicolon in a macro, reported at a `const` assertion in `abi.rs`); they were there before the Kani proofs.
+- Kani's function contracts (`#[kani::requires]`, `proof_for_contract`) would let a proof take the `requires` from the function, but need an unstable option (`-Z function-contracts`), and an expression shared by both tools can only use what both accept (no chained comparisons, no `forall`, no spec functions). Not used.
+
+What these proofs do not say: anything about two threads (Kani treats the atomic store and the fences as sequential steps), or about the mapping behind `RingMemory::buf` in `win/`. The pixel loops (`copy_rows`, `copy_clipped`, `diff_tiles`) and `Tick::elapsed` are neither verified by Verus nor proved by Kani yet.
+
+An earlier trial used Kani alone (branch `kani-proofs`, not merged): it proved the same properties of `deadline`, `next_index` and the geometry as Verus does now, but only for 64 bits, and its row proof depended on the order of the factors in the code.
 
 The unit tests cover the portable modules only. The Windows modules, where the defects that matter would be, are covered by L2 and L3. All unit tests passing says nothing about them.
 
