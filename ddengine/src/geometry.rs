@@ -827,6 +827,96 @@ pub open spec fn differs_in_rows(a: Seq<u8>, b: Seq<u8>, t: Inside, upto: int) -
     exists|i: int| 0 <= i < a.len() && 0 <= i < b.len() && #[trigger] in_rows(t, i, upto) && a[i] != b[i]
 }
 
+/// Byte `i` exists in both buffers and differs.
+pub open spec fn differs_at(a: Seq<u8>, b: Seq<u8>, i: int) -> bool {
+    0 <= i < a.len() && i < b.len() && a[i] != b[i]
+}
+
+/// What `rows_differ` returns for tile `t`: a byte of its rows differs, or a
+/// buffer is shorter than the framebuffer.
+pub open spec fn tile_differs(a: Seq<u8>, b: Seq<u8>, t: Inside) -> bool {
+    a.len() < t.g().bytes_spec() || b.len() < t.g().bytes_spec()
+        || differs_in_rows(a, b, t, t.r().bottom as int)
+}
+
+/// Byte `i` lies in the rows of one of the tiles `out`.
+pub open spec fn covered(out: Seq<Inside>, i: int) -> bool {
+    exists|k: int| 0 <= k < out.len() && #[trigger] in_rows(out[k], i, out[k].r().bottom as int)
+}
+
+/// Where row `y` of a framebuffer-sized buffer starts.
+pub open spec fn buffer_row(g: FbGeometry, y: int) -> int {
+    g.w() * 4 * y
+}
+
+/// Byte `i` lies in the pixels x0 .. x1 of one of the rows y0 .. y1.
+pub open spec fn in_cell(g: FbGeometry, i: int, x0: int, x1: int, y0: int, y1: int) -> bool {
+    exists|y: int| y0 <= y < y1 && #[trigger] buffer_row(g, y) + x0 * 4 <= i < buffer_row(g, y) + x1 * 4
+}
+
+/// The rows of a rect are the cell of its four edges.
+proof fn lemma_rows_are_a_cell(t: Inside, i: int)
+    ensures
+        in_rows(t, i, t.r().bottom as int)
+            == in_cell(t.g(), i, t.r().left as int, t.r().right as int, t.r().top as int, t.r().bottom as int),
+{
+    let (g, rc) = (t.g(), t.r());
+    if in_rows(t, i, rc.bottom as int) {
+        let y = choose|y: int| rc.top <= y < rc.bottom && #[trigger] row_start(t, y) <= i < row_start(t, y) + row_len(t);
+        assert(buffer_row(g, y) + rc.left * 4 <= i < buffer_row(g, y) + rc.right * 4);
+    }
+    if in_cell(g, i, rc.left as int, rc.right as int, rc.top as int, rc.bottom as int) {
+        let y = choose|y: int| rc.top <= y < rc.bottom
+            && #[trigger] buffer_row(g, y) + rc.left * 4 <= i < buffer_row(g, y) + rc.right * 4;
+        assert(row_start(t, y) <= i < row_start(t, y) + row_len(t));
+    }
+}
+
+/// A cell cut at x1: a byte of it lies left or right of the cut.
+proof fn lemma_cell_split_x(g: FbGeometry, i: int, x0: int, x1: int, x2: int, y0: int, y1: int)
+    ensures
+        in_cell(g, i, x0, x2, y0, y1) ==> in_cell(g, i, x0, x1, y0, y1) || in_cell(g, i, x1, x2, y0, y1),
+{
+    if in_cell(g, i, x0, x2, y0, y1) {
+        let y = choose|y: int| y0 <= y < y1 && #[trigger] buffer_row(g, y) + x0 * 4 <= i < buffer_row(g, y) + x2 * 4;
+        if i < buffer_row(g, y) + x1 * 4 {
+            assert(in_cell(g, i, x0, x1, y0, y1));
+        } else {
+            assert(in_cell(g, i, x1, x2, y0, y1));
+        }
+    }
+}
+
+/// A cell cut at y1: a byte of it lies above or below the cut.
+proof fn lemma_cell_split_y(g: FbGeometry, i: int, x0: int, x1: int, y0: int, y1: int, y2: int)
+    ensures
+        in_cell(g, i, x0, x1, y0, y2) ==> in_cell(g, i, x0, x1, y0, y1) || in_cell(g, i, x0, x1, y1, y2),
+{
+    if in_cell(g, i, x0, x1, y0, y2) {
+        let y = choose|y: int| y0 <= y < y2 && #[trigger] buffer_row(g, y) + x0 * 4 <= i < buffer_row(g, y) + x1 * 4;
+        if y < y1 {
+            assert(in_cell(g, i, x0, x1, y0, y1));
+        } else {
+            assert(in_cell(g, i, x0, x1, y1, y2));
+        }
+    }
+}
+
+/// Adding a tile keeps what was covered, and covers the tile's own rows.
+proof fn lemma_covered_push(out: Seq<Inside>, t: Inside, i: int)
+    ensures
+        covered(out, i) ==> covered(out.push(t), i),
+        in_rows(t, i, t.r().bottom as int) ==> covered(out.push(t), i),
+{
+    if covered(out, i) {
+        let k = choose|k: int| 0 <= k < out.len() && #[trigger] in_rows(out[k], i, out[k].r().bottom as int);
+        assert(out.push(t)[k] == out[k]);
+    }
+    if in_rows(t, i, t.r().bottom as int) {
+        assert(out.push(t)[out.len() as int] == t);
+    }
+}
+
 /// Row y of `r` lies inside the buffer, after every earlier row.
 proof fn lemma_row_bounds(r: Inside, y: int)
     requires
@@ -1059,11 +1149,18 @@ pub fn copy_clipped(dst: &mut [u8], src: &[u8], src_pitch: usize, cr: &ClippedRe
 /// Compares `r` between two framebuffer-sized buffers in tiles of `tile` px
 /// and returns the differing tiles (clipped to r). Pure comparison; the
 /// caller copies. A `tile` below 1 compares `r` as one tile.
+///
+/// Verus proves that the tiles returned are the differing ones, no more
+/// and no fewer: every tile returned differs (`tile_differs`), and every
+/// byte of `r` that differs lies in a tile returned (`covered`).
 #[verus_spec(out =>
     ensures
         forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).g() == r.g()
             && r.r().left <= out@[k].r().left && out@[k].r().right <= r.r().right
             && r.r().top <= out@[k].r().top && out@[k].r().bottom <= r.r().bottom,
+        forall|k: int| 0 <= k < out@.len() ==> tile_differs(a@, b@, #[trigger] out@[k]),
+        forall|i: int| differs_at(a@, b@, i) && #[trigger] in_rows(*r, i, r.r().bottom as int)
+            ==> covered(out@, i),
 )]
 pub fn diff_tiles(a: &[u8], b: &[u8], r: &Inside, tile: i32) -> Vec<Inside> {
     proof! { use_type_invariant(r); use_type_invariant(&r.geom); }
@@ -1080,6 +1177,11 @@ pub fn diff_tiles(a: &[u8], b: &[u8], r: &Inside, tile: i32) -> Vec<Inside> {
             forall|k: int| 0 <= k < changed@.len() ==> (#[trigger] changed@[k]).g() == r.g()
                 && rc.left <= changed@[k].r().left && changed@[k].r().right <= rc.right
                 && rc.top <= changed@[k].r().top && changed@[k].r().bottom <= rc.bottom,
+            forall|k: int| 0 <= k < changed@.len() ==> tile_differs(a@, b@, #[trigger] changed@[k]),
+            // every differing byte in the rows of tiles done so far is covered
+            forall|i: int| differs_at(a@, b@, i)
+                && #[trigger] in_cell(geom, i, rc.left as int, rc.right as int, rc.top as int, ty as int)
+                ==> covered(changed@, i),
         decreases rc.bottom - ty
     ))]
     while ty < rc.bottom {
@@ -1100,6 +1202,14 @@ pub fn diff_tiles(a: &[u8], b: &[u8], r: &Inside, tile: i32) -> Vec<Inside> {
                 forall|k: int| 0 <= k < changed@.len() ==> (#[trigger] changed@[k]).g() == r.g()
                     && rc.left <= changed@[k].r().left && changed@[k].r().right <= rc.right
                     && rc.top <= changed@[k].r().top && changed@[k].r().bottom <= rc.bottom,
+                forall|k: int| 0 <= k < changed@.len() ==> tile_differs(a@, b@, #[trigger] changed@[k]),
+                forall|i: int| differs_at(a@, b@, i)
+                    && #[trigger] in_cell(geom, i, rc.left as int, rc.right as int, rc.top as int, ty as int)
+                    ==> covered(changed@, i),
+                // and in this row of tiles, left of tx
+                forall|i: int| differs_at(a@, b@, i)
+                    && #[trigger] in_cell(geom, i, rc.left as int, tx as int, ty as int, bottom as int)
+                    ==> covered(changed@, i),
             decreases rc.right - tx
         ))]
         while tx < rc.right {
@@ -1112,12 +1222,41 @@ pub fn diff_tiles(a: &[u8], b: &[u8], r: &Inside, tile: i32) -> Vec<Inside> {
                 rect: Rect::new(tx, ty, right, bottom),
                 geom,
             };
-            if rows_differ(a, b, &t) {
+            proof_decl! { let ghost before = changed@; }
+            let differs = rows_differ(a, b, &t);
+            if differs {
                 changed.push(t);
+            }
+            proof! {
+                assert forall|i: int| differs_at(a@, b@, i)
+                    && #[trigger] in_cell(geom, i, rc.left as int, rc.right as int, rc.top as int, ty as int)
+                    implies covered(changed@, i) by {
+                    lemma_covered_push(before, t, i);
+                }
+                assert forall|i: int| differs_at(a@, b@, i)
+                    && #[trigger] in_cell(geom, i, rc.left as int, right as int, ty as int, bottom as int)
+                    implies covered(changed@, i) by {
+                    lemma_cell_split_x(geom, i, rc.left as int, tx as int, right as int, ty as int, bottom as int);
+                    lemma_rows_are_a_cell(t, i);
+                    lemma_covered_push(before, t, i);
+                }
             }
             tx = right;
         }
+        proof! {
+            assert forall|i: int| differs_at(a@, b@, i)
+                && #[trigger] in_cell(geom, i, rc.left as int, rc.right as int, rc.top as int, bottom as int)
+                implies covered(changed@, i) by {
+                lemma_cell_split_y(geom, i, rc.left as int, rc.right as int, rc.top as int, ty as int, bottom as int);
+            }
+        }
         ty = bottom;
+    }
+    proof! {
+        assert forall|i: int| differs_at(a@, b@, i) && #[trigger] in_rows(*r, i, r.r().bottom as int)
+            implies covered(changed@, i) by {
+            lemma_rows_are_a_cell(*r, i);
+        }
     }
     changed
 }
