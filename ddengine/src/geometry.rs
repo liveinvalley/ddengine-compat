@@ -487,6 +487,7 @@ impl Dirty {
         ensures
             final(self).g() == old(self).g(),
             final(self)@.len() == if old(self)@.len() == 0 { 0nat } else { 1nat },
+            old(self)@.len() > 0 ==> final(self)@[0].r() == join_all(old(self)@),
     )]
     pub fn fold_to_union(&mut self) {
         if let Some(u) = self.union() {
@@ -500,7 +501,7 @@ impl Dirty {
     #[verus_spec(u =>
         ensures
             match u {
-                Some(u) => self@.len() > 0 && u.g() == self.g(),
+                Some(u) => self@.len() > 0 && u.g() == self.g() && u.r() == join_all(self@),
                 None => self@.len() == 0,
             }
     )]
@@ -510,19 +511,22 @@ impl Dirty {
             return None;
         }
         let mut u = self.rects[0];
-        proof! { assert(u.g() == self.g()); }
+        proof! { assert(u.g() == self.g()); assert(self@.take(1).drop_last() =~= Seq::<Inside>::empty()); }
         let mut k = 1;
         #[cfg_attr(verus_only, verus_spec(
             invariant
                 1 <= k <= self@.len(),
                 u.g() == self.g(),
+                u.r() == join_all(self@.take(k as int)),
                 forall|k: int| 0 <= k < self@.len() ==> (#[trigger] self@[k]).g() == self.g(),
             decreases self@.len() - k
         ))]
         while k < self.rects.len() {
             u = u.union(&self.rects[k]);
+            proof! { assert(self@.take(k + 1).drop_last() =~= self@.take(k as int)); }
             k += 1;
         }
+        proof! { assert(self@.take(k as int) =~= self@); }
         Some(u)
     }
     #[verus_spec(ensures final(self).g() == old(self).g(), final(self)@.len() == 0)]
@@ -777,6 +781,17 @@ impl Placement {
 impl ClippedRect {
     pub closed spec fn fb_spec(&self) -> Inside {
         self.fb
+    }
+}
+
+/// The smallest rect containing every rect of `s` (for a non-empty `s`).
+pub open spec fn join_all(s: Seq<Inside>) -> Rect<Fb>
+    decreases s.len(),
+{
+    if s.len() <= 1 {
+        s[0].r()
+    } else {
+        join_all(s.drop_last()).join(s.last().r())
     }
 }
 
