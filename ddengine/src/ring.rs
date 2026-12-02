@@ -19,8 +19,9 @@
 //!   and the ring is not `Clone`.
 //!
 //! Rules proved by Verus (docs/testing.md §1.1): the first two above, for any
-//! counter value and any number of records; the raw write and the atomic
-//! store are trusted (`write_record`, `store_counter`).
+//! counter value and any number of records. Verus trusts the raw write and
+//! the atomic counter (`write_record`, `store_counter`, `load_counter`);
+//! Kani proves those, as sequential steps (§1.2, the `proofs` module).
 
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -174,24 +175,27 @@ impl<M: RingMemory> ChangeRing<M> {
 
     /// Writes record `index`. The `requires` is what makes the write sound;
     /// Verus checks it at every call.
+    /// The record (`blit_record`) is proved by Verus; the address (`slot`) and
+    /// the write itself by Kani (the `proofs` module below).
     #[verus_verify(external_body)]
     #[verus_spec(requires 1 <= index < MAX_CHANGES_BUF)]
     fn write_record(&self, index: u32, r: Rect<Fb>) {
-        let rec = ChangesRecord {
-            kind: RecordType::Blit as u32,
-            rect: AbiRect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            },
-            point: AbiPoint { x: 0, y: 0 },
-        };
+        let rec = blit_record(r);
+        // SAFETY: `slot` is a valid, aligned place for one record inside
+        // memory kept alive by self.mem; single producer (see `new`).
+        unsafe { ptr::write(self.slot(index), rec) };
+    }
+
+    /// Where record `index` lives in the shared memory. Kani proves that for
+    /// 1 <= index < MAX_CHANGES_BUF this is a record-sized, aligned place
+    /// inside the buffer, clear of the counter, of slot 0 and of every other slot.
+    #[verus_verify(external)]
+    fn slot(&self, index: u32) -> *mut ChangesRecord {
         let base = self.mem.buf().as_ptr();
-        // SAFETY: 1 <= index < MAX_CHANGES_BUF (the `requires`, proved at every
-        // call by Verus), inside memory kept alive by self.mem; single
-        // producer (see `new`).
-        unsafe { ptr::write(ptr::addr_of_mut!((*base).pointrect[index as usize]), rec) };
+        // SAFETY: only an address is computed, not dereferenced; `base` points
+        // to a valid ChangesBuf (`RingMemory`), and the array index is
+        // bounds-checked.
+        unsafe { ptr::addr_of_mut!((*base).pointrect[index as usize]) }
     }
 
     /// Publishes the counter, after the records it announces.
@@ -215,6 +219,27 @@ fn next_index(counter: u32) -> u32 {
         next
     } else {
         1
+    }
+}
+
+/// The record that announces `r` (a plain blit).
+#[verus_spec(rec =>
+    ensures
+        rec.kind == RecordType::Blit as u32,
+        rec.rect.left == r.left, rec.rect.top == r.top,
+        rec.rect.right == r.right, rec.rect.bottom == r.bottom,
+        rec.point.x == 0, rec.point.y == 0,
+)]
+fn blit_record(r: Rect<Fb>) -> ChangesRecord {
+    ChangesRecord {
+        kind: RecordType::Blit as u32,
+        rect: AbiRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        point: AbiPoint { x: 0, y: 0 },
     }
 }
 
@@ -440,5 +465,98 @@ pub(crate) mod tests {
             assert_eq!(mem.rec(expected).rect.left, 10, "from {start}");
             assert_eq!(mem.rec(0), ChangesRecord::default(), "from {start}");
         }
+    }
+}
+
+/// Kani proofs (docs/testing.md §1.2) of what Verus trusts in this module:
+/// the bodies of `write_record`, `store_counter` and `load_counter`, and
+/// `slot`. Each assumes exactly the `requires` Verus proves at the call.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::cell::UnsafeCell;
+
+    const ZERO: ChangesRecord = ChangesRecord {
+        kind: 0,
+        rect: AbiRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        point: AbiPoint { x: 0, y: 0 },
+    };
+
+    /// The ChangesBuf the proofs write into. A static, not a heap
+    /// allocation: the model checker then sees one fixed object.
+    struct SyncBuf(UnsafeCell<ChangesBuf>);
+    // SAFETY: proof-only; used by one thread.
+    unsafe impl Sync for SyncBuf {}
+    static BUF: SyncBuf = SyncBuf(UnsafeCell::new(ChangesBuf {
+        counter: 1,
+        pointrect: [ZERO; MAX_CHANGES_BUF as usize],
+    }));
+
+    struct StaticRing;
+    // SAFETY: a static is valid and aligned for the whole run.
+    unsafe impl RingMemory for StaticRing {
+        fn buf(&self) -> NonNull<ChangesBuf> {
+            NonNull::new(BUF.0.get()).unwrap()
+        }
+    }
+
+    fn ring() -> ChangeRing<StaticRing> {
+        let geom = FbGeometry::of_area(Rect::new(0, 0, 1920, 1080)).unwrap();
+        // SAFETY: the only ring for this memory
+        unsafe { ChangeRing::new(Arc::new(StaticRing), geom) }
+    }
+    /// An index as `write_record` requires it.
+    fn any_valid_index() -> u32 {
+        let index: u32 = kani::any();
+        kani::assume(1 <= index && index < MAX_CHANGES_BUF);
+        index
+    }
+
+    /// For any valid index, `slot` is record-sized and aligned, inside the
+    /// buffer, after the counter and slot 0, and apart from every other slot.
+    /// With `ptr::write` writing exactly one record there, a write to record
+    /// `index` changes nothing else in the buffer.
+    #[kani::proof]
+    fn a_slot_is_its_own_record_inside_the_buffer() {
+        let ring = ring();
+        let index = any_valid_index();
+        let other: u32 = kani::any();
+        kani::assume(other < MAX_CHANGES_BUF && other != index);
+
+        let base = BUF.0.get() as usize;
+        let size = size_of::<ChangesRecord>();
+        let first = base + std::mem::offset_of!(ChangesBuf, pointrect);
+        let at = ring.slot(index) as usize;
+        assert!(at == first + index as usize * size);
+        assert!(at % align_of::<ChangesRecord>() == 0);
+        assert!(first + size <= at); // past the counter and slot 0
+        assert!(at + size <= base + size_of::<ChangesBuf>());
+        let o = ring.slot(other) as usize;
+        assert!(at + size <= o || o + size <= at);
+    }
+
+    /// `write_record`'s body, under its `requires`: the write is valid (in
+    /// bounds, aligned, to live memory).
+    #[kani::proof]
+    fn write_record_is_a_valid_write() {
+        let ring = ring();
+        let r = Rect::<Fb>::new(kani::any(), kani::any(), kani::any(), kani::any());
+        ring.write_record(any_valid_index(), r);
+    }
+
+    /// `store_counter` and `load_counter`, under `store_counter`'s `requires`:
+    /// valid accesses, and the counter reads back as stored (one thread).
+    #[kani::proof]
+    fn the_counter_reads_back_as_stored() {
+        let ring = ring();
+        let c = any_valid_index();
+        ring.store_counter(c);
+        assert!(ring.load_counter() == c);
+        assert!(ring.counter() == c);
     }
 }

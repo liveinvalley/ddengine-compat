@@ -52,7 +52,7 @@ jobs:
           cargo test
           cargo clippy --all-targets -- -D warnings
 
-  proofs:
+  verus:
     # The Verus proofs in the portable modules (docs/testing.md §1.1):
     # properties that hold for every input, proved from the specifications
     # written on the code. The release is pinned with its published digest;
@@ -78,3 +78,20 @@ jobs:
         run: |
           verus --version
           ./scripts/verus.sh
+
+  kani:
+    # The Kani proofs of the code the Verus proofs trust (docs/testing.md
+    # §1.2): the raw write and the counter in the change ring. A Kani proof
+    # that stops working may hang instead of failing, hence the time limits.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DD_KANI_TIMEOUT: 600
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Proofs
+        run: ./scripts/kani.sh
