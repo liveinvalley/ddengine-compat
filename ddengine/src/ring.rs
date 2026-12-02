@@ -18,8 +18,9 @@
 //! - There is one producer per mapping: `new` is `unsafe` with that contract,
 //!   and the ring is not `Clone`.
 //!
-//! Rules proved by Verus (docs/testing.md §1.1): the first two above, for any
-//! counter value and any number of records. Verus trusts the raw write and
+//! Rules proved by Verus (docs/testing.md §1.1): the first two above, the
+//! folding rule, and which record goes to which index, for any counter value
+//! and any number of records (`publish`). Verus trusts the raw write and
 //! the atomic counter (`write_record`, `store_counter`, `load_counter`);
 //! Kani proves those, as sequential steps (§1.2, the `proofs` module).
 
@@ -31,6 +32,8 @@ use vstd::prelude::*;
 
 use crate::abi::{AbiPoint, AbiRect, ChangesBuf, ChangesRecord, MAX_CHANGES_BUF, RecordType};
 use crate::geometry::{Dirty, Fb, Rect};
+#[cfg(verus_keep_ghost)]
+use crate::geometry::{FbGeometry, Inside, join_all};
 
 /// Memory that holds the `ChangesBuf` shared with winvnc.
 ///
@@ -90,67 +93,110 @@ impl<M: RingMemory> ChangeRing<M> {
     /// Returns the number of records written (0 when pending was empty).
     ///
     /// Verus proves (docs/testing.md §1.1), for a ring in any state and any
-    /// pending rects, that every record goes to an index 1 ..= MAX_CHANGES_BUF-1
-    /// (the `requires` of `write_record`), the records to distinct indices in
-    /// the order of the contract's rule, and that the published counter is a
-    /// valid index (`store_counter`). The unread count saturates at u32::MAX.
+    /// pending rects, exactly what one call does. With `start` the counter it
+    /// found and `writes` / `stores` the calls of `write_record` /
+    /// `store_counter` it made (ghost values, erased from the DLL):
+    /// - the rects written are `rects_to_write`: the pending rects, or their
+    ///   union past MAX_PENDING_BEFORE_UNION, or the whole framebuffer past
+    ///   MAX_UNREAD unread records; `written` is their number;
+    /// - record k goes to the k+1-th index after `start` by the contract's
+    ///   rule, 1 ..= MAX_CHANGES_BUF-1, no two to the same index;
+    /// - the counter is stored once, after the records, naming the last one
+    ///   (nothing is stored when nothing is written);
+    /// - the unread count becomes (0 if `consumer_idle`, else what it was)
+    ///   plus `written`, saturating at u32::MAX.
     #[verus_spec(written =>
+        with -> out: Ghost<(u32, Seq<(u32, Rect<Fb>)>, Seq<u32>)>
         ensures
             final(pending)@.len() == 0,
-            written <= Self::MAX_PENDING_BEFORE_UNION,
-            written == 0 ==> final(self).unread_spec() == if consumer_idle { 0 } else { old(self).unread_spec() },
+            final(pending).g() == old(pending).g(),
+            ({
+                let (start, writes, stores) = out@;
+                let unread0 = if consumer_idle { 0u32 } else { old(self).unread_spec() };
+                let rects = rects_to_write(old(pending)@, old(pending).g(), unread0);
+                &&& written == rects.len()
+                &&& written <= Self::MAX_PENDING_BEFORE_UNION
+                &&& writes.len() == written
+                &&& forall|k: int| 0 <= k < written ==> #[trigger] writes[k]
+                        == (idx_after(start, (k + 1) as nat), rects[k])
+                &&& forall|k: int| 0 <= k < written ==> 1 <= (#[trigger] writes[k]).0 < MAX_CHANGES_BUF
+                &&& forall|i: int, j: int| 0 <= i < j < written ==> #[trigger] writes[i].0 != #[trigger] writes[j].0
+                &&& stores == if written == 0 { Seq::<u32>::empty() } else { seq![idx_after(start, written as nat)] }
+                &&& final(self).unread_spec() as int
+                        == if unread0 + written > u32::MAX { u32::MAX as int } else { unread0 + written }
+            }),
     )]
     pub fn publish(&mut self, pending: &mut Dirty, consumer_idle: bool) -> usize {
+        proof_decl! {
+            let ghost before: Seq<Inside> = pending@;
+            let ghost geom = pending.g();
+            // what `out` reports (see the specification)
+            let ghost mut start: u32 = 0;
+            let ghost mut writes: Seq<(u32, Rect<Fb>)> = Seq::empty();
+            let ghost mut stores: Seq<u32> = Seq::empty();
+        }
         if consumer_idle {
             self.unread = 0;
         }
-        if pending.is_empty() {
-            return 0;
-        }
-        // unread + pending > MAX_UNREAD, without a sum that could overflow
-        if pending.len() > Self::MAX_UNREAD.saturating_sub(self.unread) as usize {
-            pending.fold_to_whole();
-        } else if pending.len() > Self::MAX_PENDING_BEFORE_UNION {
-            pending.fold_to_union();
-        }
-
-        // winvnc could have written any value into the counter
-        let mut c = self.load_counter();
-        proof_decl! {
-            let ghost start = c;
-            // the indices written so far, in order
-            let ghost mut written_at: Seq<u32> = Seq::empty();
-        }
-        let mut k = 0;
-        #[cfg_attr(verus_only, verus_spec(
-            invariant
-                k <= pending@.len() <= Self::MAX_PENDING_BEFORE_UNION,
-                written_at.len() == k,
-                c == idx_after(start, k as nat),
-                forall|i: int| 0 <= i < k ==> #[trigger] written_at[i] == idx_after(start, (i + 1) as nat),
-                forall|i: int, j: int| 0 <= i < j < k ==> #[trigger] written_at[i] != #[trigger] written_at[j],
-            decreases pending@.len() - k
-        ))]
-        while k < pending.len() {
-            let next = next_index(c);
-            proof! {
-                lemma_in_range(start, (k + 1) as nat);
-                assert forall|i: int| 0 <= i < k implies
-                    #[trigger] idx_after(start, (i + 1) as nat) != idx_after(start, (k + 1) as nat) by {
-                    lemma_distinct(start, (i + 1) as nat, (k + 1) as nat);
-                }
-                written_at = written_at.push(next);
+        let written = if pending.is_empty() {
+            0
+        } else {
+            // unread + pending > MAX_UNREAD, without a sum that could overflow
+            if pending.len() > Self::MAX_UNREAD.saturating_sub(self.unread) as usize {
+                pending.fold_to_whole();
+            } else if pending.len() > Self::MAX_PENDING_BEFORE_UNION {
+                pending.fold_to_union();
             }
-            self.write_record(next, pending.get(k).rect());
-            c = next;
-            k += 1;
-        }
-        proof! { lemma_in_range(start, k as nat); } // k > 0: pending is not empty
-        self.store_counter(c);
+            proof! {
+                let rects = rects_to_write(before, geom, self.unread);
+                assert(pending@.len() == rects.len());
+                assert forall|k: int| 0 <= k < pending@.len() implies #[trigger] pending@[k].r() == rects[k] by {}
+            }
 
-        let written = pending.len();
+            // winvnc could have written any value into the counter
+            let mut c = self.load_counter();
+            proof_decl! {
+                // the indices written so far, in order
+                let ghost mut written_at: Seq<u32> = Seq::empty();
+            }
+            proof! { start = c; }
+            let mut k = 0;
+            #[cfg_attr(verus_only, verus_spec(
+                invariant
+                    k <= pending@.len() <= Self::MAX_PENDING_BEFORE_UNION,
+                    written_at.len() == k,
+                    c == idx_after(start, k as nat),
+                    forall|i: int| 0 <= i < k ==> #[trigger] written_at[i] == idx_after(start, (i + 1) as nat),
+                    forall|i: int, j: int| 0 <= i < j < k ==> #[trigger] written_at[i] != #[trigger] written_at[j],
+                    writes.len() == k,
+                    forall|i: int| 0 <= i < k ==> #[trigger] writes[i] == (written_at[i], pending@[i].r()),
+                decreases pending@.len() - k
+            ))]
+            while k < pending.len() {
+                let next = next_index(c);
+                proof! {
+                    lemma_in_range(start, (k + 1) as nat);
+                    assert forall|i: int| 0 <= i < k implies
+                        #[trigger] idx_after(start, (i + 1) as nat) != idx_after(start, (k + 1) as nat) by {
+                        lemma_distinct(start, (i + 1) as nat, (k + 1) as nat);
+                    }
+                    written_at = written_at.push(next);
+                }
+                proof_with!(Ghost(writes) => Ghost(writes_after));
+                let () = self.write_record(next, pending.get(k).rect());
+                proof! { writes = writes_after; }
+                c = next;
+                k += 1;
+            }
+            proof! { lemma_in_range(start, k as nat); } // k > 0: pending is not empty
+            proof_with!(Ghost(stores) => Ghost(stores_after));
+            let () = self.store_counter(c);
+            proof! { stores = stores_after; }
+            pending.len()
+        };
         self.unread = self.unread.saturating_add(written as u32);
         pending.clear();
+        proof_with!(|= Ghost((start, writes, stores)));
         written
     }
 
@@ -164,13 +210,23 @@ impl<M: RingMemory> ChangeRing<M> {
     /// Verus checks it at every call.
     /// The record (`blit_record`) is proved by Verus; the address (`slot`) and
     /// the write itself by Kani (the `proofs` module below).
+    /// `log_out` is `log_in` with this write appended: a ghost record of the
+    /// writes, which is how `publish` states what it wrote.
+    // The `()` at the end carries the ghost output under Verus.
+    #[allow(clippy::unused_unit)]
     #[verus_verify(external_body)]
-    #[verus_spec(requires 1 <= index < MAX_CHANGES_BUF)]
+    #[verus_spec(
+        with Ghost(log_in): Ghost<Seq<(u32, Rect<Fb>)>> -> log_out: Ghost<Seq<(u32, Rect<Fb>)>>
+        requires 1 <= index < MAX_CHANGES_BUF
+        ensures log_out@ == log_in.push((index, r))
+    )]
     fn write_record(&self, index: u32, r: Rect<Fb>) {
         let rec = blit_record(r);
         // SAFETY: `slot` is a valid, aligned place for one record inside
         // memory kept alive by self.mem; single producer (see `new`).
         unsafe { ptr::write(self.slot(index), rec) };
+        proof_with!(|= Ghost::assume_new());
+        ()
     }
 
     /// Where record `index` lives in the shared memory. Kani proves that for
@@ -186,13 +242,21 @@ impl<M: RingMemory> ChangeRing<M> {
     }
 
     /// Publishes the counter, after the records it announces.
+    /// `log_out` is `log_in` with this store appended (as for `write_record`).
+    #[allow(clippy::unused_unit)]
     #[verus_verify(external_body)]
-    #[verus_spec(requires 1 <= c < MAX_CHANGES_BUF)]
+    #[verus_spec(
+        with Ghost(log_in): Ghost<Seq<u32>> -> log_out: Ghost<Seq<u32>>
+        requires 1 <= c < MAX_CHANGES_BUF
+        ensures log_out@ == log_in.push(c)
+    )]
     fn store_counter(&self, c: u32) {
         // The records must be visible before the counter that announces them.
         fence(Ordering::SeqCst);
         self.counter_atomic().store(c, Ordering::SeqCst);
         fence(Ordering::SeqCst);
+        proof_with!(|= Ghost::assume_new());
+        ()
     }
 }
 
@@ -236,6 +300,21 @@ verus! {
 impl<M: RingMemory> ChangeRing<M> {
     pub closed spec fn unread_spec(&self) -> u32 {
         self.unread
+    }
+}
+
+/// The rects one call of `publish` writes, given the pending rects of
+/// framebuffer `g` and the unread count after `consumer_idle` is applied.
+pub open spec fn rects_to_write(p: Seq<Inside>, g: FbGeometry, unread: u32) -> Seq<Rect<Fb>> {
+    let room: int = if unread >= 1000 { 0 } else { 1000 - unread };
+    if p.len() == 0 {
+        Seq::empty()
+    } else if p.len() > room {
+        seq![g.bounds_spec()]
+    } else if p.len() > 200 {
+        seq![join_all(p)]
+    } else {
+        p.map_values(|i: Inside| i.r())
     }
 }
 
