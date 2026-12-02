@@ -10,6 +10,7 @@ At release time, the section whose heading matches the tag (`## [X.Y.Z]`) become
   - `StartW8V2` fails, with a line in the log, when the virtual screen lies outside -32768..32767 or its framebuffer would not fit in memory. Windows keeps the virtual screen within that range, so a real machine should not see this.
   - Coordinates from Windows that would leave the 32-bit range are saturated instead of overflowing. They are then outside the framebuffer and are dropped as before.
   - A changed rect that belongs to another framebuffer makes the whole screen dirty. The engine has one framebuffer, so this does not happen.
+  - A changed rect that DXGI reports outside the captured frame is skipped, with a line in the log, instead of stopping the capture thread with a panic. A GDI capture whose buffer is smaller than the framebuffer fails the same way. Neither should happen.
 
 ### Fixed
 - The unread count of the change ring saturates at 4,294,967,295 instead of overflowing. Before, after 2^32 records without a read (about 2.3 years at 60 publishes per second), it panicked in debug builds and wrapped to 0 in the released DLL.

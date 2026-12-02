@@ -174,12 +174,18 @@ impl GdiCapturer {
         let bits = dib.bits();
         match mode {
             GdiMode::Overwrite => {
-                geometry::copy_rows(clean, bits, r);
+                if !geometry::copy_rows(clean, bits, r) {
+                    dlog!("gdi: a buffer is smaller than the framebuffer, nothing copied");
+                    return false;
+                }
                 changed.mark(*r);
             }
             GdiMode::DiffTiles => {
                 for t in geometry::diff_tiles(clean, bits, r, TILE_PX) {
-                    geometry::copy_rows(clean, bits, &t);
+                    if !geometry::copy_rows(clean, bits, &t) {
+                        dlog!("gdi: a buffer is smaller than the framebuffer, nothing copied");
+                        return false;
+                    }
                     changed.mark(t);
                 }
             }

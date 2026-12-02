@@ -322,8 +322,14 @@ impl DxgiDup {
 
         let at = fb.placement_of(desk);
         for cr in geometry::clip_to_framebuffer(&rects, at, fb) {
-            geometry::copy_clipped(clean, mapped.bytes(), mapped.pitch, &cr);
-            fb_rects.mark(cr.fb());
+            if geometry::copy_clipped(clean, mapped.bytes(), mapped.pitch, &cr) {
+                fb_rects.mark(cr.fb());
+            } else {
+                dlog!(
+                    "a changed rect lies outside the mapped frame, skipped: {:?}",
+                    cr.fb()
+                );
+            }
         }
         drop(mapped); // Unmap
         drop(frame); // ReleaseFrame
