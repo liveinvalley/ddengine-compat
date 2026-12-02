@@ -13,6 +13,7 @@ At release time, the section whose heading matches the tag (`## [X.Y.Z]`) become
   - A changed rect that DXGI reports outside the captured frame is skipped, with a line in the log, instead of stopping the capture thread with a panic. A GDI capture whose buffer is smaller than the framebuffer fails the same way. Neither should happen.
 
 ### Fixed
+- The view of the change ring is mapped with its length, and the real size of both views is checked (`VirtualQuery`). Before, the change ring's view took whatever size the mapping had: a mapping of that name that already existed with a smaller size (Windows then hands back the existing one) would have been written past its end. `StartW8V2` now fails instead, with a line in the log.
 - The unread count of the change ring saturates at 4,294,967,295 instead of overflowing. Before, after 2^32 records without a read (about 2.3 years at 60 publishes per second), it panicked in debug builds and wrapped to 0 in the released DLL.
 - In the 32-bit DLL, a framebuffer whose size does not fit in 32 bits (a virtual screen over 2^30 pixels) is refused at start. Before, its size wrapped around.
 

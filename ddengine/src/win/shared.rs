@@ -33,8 +33,8 @@ use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::PCWSTR;
@@ -49,19 +49,43 @@ use crate::slot::FbLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateError {
     ChangesMapping(u32),
-    ChangesView(u32),
+    ChangesView(ViewError),
     FbMapping(u32),
-    FbView(u32),
+    FbView(ViewError),
     Event(u32),
+}
+
+/// Why a view could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewError {
+    /// MapViewOfFile or VirtualQuery failed (GetLastError).
+    Failed(u32),
+    /// The view is shorter than asked for: the named mapping already existed
+    /// with a smaller size (CreateFileMapping then returns the existing one).
+    TooSmall { have: usize, need: usize },
+}
+
+impl fmt::Display for ViewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(e) => write!(f, "failed {e}"),
+            Self::TooSmall { have, need } => {
+                write!(
+                    f,
+                    "gave {have} bytes, {need} needed (an older mapping of that name?)"
+                )
+            }
+        }
+    }
 }
 
 impl fmt::Display for CreateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ChangesMapping(e) => write!(f, "CreateFileMapping(changes) failed {e}"),
-            Self::ChangesView(e) => write!(f, "MapViewOfFile(changes) failed {e}"),
+            Self::ChangesView(e) => write!(f, "MapViewOfFile(changes) {e}"),
             Self::FbMapping(e) => write!(f, "CreateFileMapping(fb) failed {e}"),
-            Self::FbView(e) => write!(f, "MapViewOfFile(fb) failed {e}"),
+            Self::FbView(e) => write!(f, "MapViewOfFile(fb) {e}"),
             Self::Event(e) => write!(f, "CreateEvent failed {e}"),
         }
     }
@@ -78,8 +102,12 @@ unsafe impl Send for MappedView {}
 unsafe impl Sync for MappedView {}
 
 impl MappedView {
-    fn map(mapping: &OwnedHandle, len: usize) -> Option<MappedView> {
-        // SAFETY: valid mapping handle; len is the mapping's size.
+    /// Maps the first `len` bytes of the mapping, and checks that the view
+    /// really is that long. A named mapping that already existed keeps its
+    /// own size, whatever size was asked for when "creating" it, so the
+    /// length of a view cannot be taken from the request alone.
+    fn map(mapping: &OwnedHandle, len: usize) -> Result<MappedView, ViewError> {
+        // SAFETY: valid mapping handle
         let a = unsafe {
             MapViewOfFile(
                 HANDLE(mapping.as_raw_handle()),
@@ -89,7 +117,29 @@ impl MappedView {
                 len,
             )
         };
-        NonNull::new(a.Value.cast::<u8>()).map(|base| MappedView { base })
+        let base =
+            NonNull::new(a.Value.cast::<u8>()).ok_or_else(|| ViewError::Failed(last_error()))?;
+        let view = MappedView { base }; // unmapped again on every path below
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is a valid buffer of the size given
+        let got = unsafe {
+            VirtualQuery(
+                Some(base.as_ptr().cast()),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            return Err(ViewError::Failed(last_error()));
+        }
+        // the pages from `base` on that share its state: the view, rounded up to pages
+        if info.RegionSize < len {
+            return Err(ViewError::TooSmall {
+                have: info.RegionSize,
+                need: len,
+            });
+        }
+        Ok(view)
     }
 }
 
@@ -181,9 +231,10 @@ impl SharedSession {
 
         let changes_map = create_mapping(abi::NAME_CHANGES, changes_len, "change ring")
             .map_err(|e| CreateError::ChangesMapping(win32_code(&e)))?;
-        let changes_view = MappedView::map(&changes_map, 0)
-            .ok_or_else(|| CreateError::ChangesView(last_error()))?;
-        // SAFETY: the view is changes_len bytes; zero is a valid ChangesBuf.
+        let changes_view =
+            MappedView::map(&changes_map, changes_len).map_err(CreateError::ChangesView)?;
+        // SAFETY: the view is at least changes_len bytes (`MappedView::map`
+        // checked it); zero is a valid ChangesBuf.
         unsafe {
             std::ptr::write_bytes(changes_view.base.as_ptr(), 0, changes_len);
             (*changes_view.base.cast::<ChangesBuf>().as_ptr()).counter = 1; // consumer starts at 1
@@ -191,9 +242,8 @@ impl SharedSession {
 
         let fb_map = create_mapping(abi::NAME_BITMAP, fb_len, "framebuffer")
             .map_err(|e| CreateError::FbMapping(win32_code(&e)))?;
-        let fb_view =
-            MappedView::map(&fb_map, fb_len).ok_or_else(|| CreateError::FbView(last_error()))?;
-        // SAFETY: the view is fb_len bytes.
+        let fb_view = MappedView::map(&fb_map, fb_len).map_err(CreateError::FbView)?;
+        // SAFETY: the view is at least fb_len bytes (`MappedView::map` checked it).
         unsafe { std::ptr::write_bytes(fb_view.base.as_ptr(), 0, fb_len) };
 
         let screen_ev =
