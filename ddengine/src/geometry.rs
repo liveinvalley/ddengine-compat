@@ -466,7 +466,6 @@ impl Dirty {
     pub fn get(&self, k: usize) -> Inside {
         self.rects[k]
     }
-    #[verus_verify(external)]
     pub fn iter(&self) -> impl Iterator<Item = &Inside> {
         self.rects.iter()
     }
@@ -823,6 +822,11 @@ pub open spec fn in_rows(r: Inside, i: int, upto: int) -> bool {
     exists|y: int| r.r().top <= y < upto && #[trigger] row_start(r, y) <= i < row_start(r, y) + row_len(r)
 }
 
+/// Some byte of the rows of `t` above row `upto` differs between `a` and `b`.
+pub open spec fn differs_in_rows(a: Seq<u8>, b: Seq<u8>, t: Inside, upto: int) -> bool {
+    exists|i: int| 0 <= i < a.len() && 0 <= i < b.len() && #[trigger] in_rows(t, i, upto) && a[i] != b[i]
+}
+
 /// Row y of `r` lies inside the buffer, after every earlier row.
 proof fn lemma_row_bounds(r: Inside, y: int)
     requires
@@ -1118,16 +1122,59 @@ pub fn diff_tiles(a: &[u8], b: &[u8], r: &Inside, tile: i32) -> Vec<Inside> {
     changed
 }
 
-/// Whether any row of `t` differs between `a` and `b`. Trusted by Verus:
-/// safe code with no `requires`, which Verus cannot read (a closure and
-/// slice comparisons); a buffer shorter than the framebuffer panics on the
-/// bounds check.
-#[verus_verify(external_body)]
+/// Whether any byte of the rows of `t` differs between `a` and `b`. A buffer
+/// shorter than the framebuffer counts as different (the caller's copy then
+/// refuses it).
+#[verus_spec(d =>
+    ensures
+        d == (a@.len() < t.g().bytes_spec() || b@.len() < t.g().bytes_spec()
+            || differs_in_rows(a@, b@, *t, t.r().bottom as int)),
+)]
 fn rows_differ(a: &[u8], b: &[u8], t: &Inside) -> bool {
-    t.rows().any(|y| match t.row_range(y) {
-        Some(range) => a[range.clone()] != b[range],
-        None => false,
-    })
+    let n = t.geom.bytes();
+    if a.len() < n || b.len() < n {
+        return true;
+    }
+    proof! {
+        use_type_invariant(t);
+        use_type_invariant(&t.geom);
+    }
+    let mut y = t.rect.top;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            t.r().top <= y <= t.r().bottom,
+            a@.len() >= t.g().bytes_spec(), b@.len() >= t.g().bytes_spec(),
+            0 <= t.r().left < t.r().right <= t.g().w(),
+            0 <= t.r().top < t.r().bottom <= t.g().h(),
+            !differs_in_rows(a@, b@, *t, y as int),
+        decreases t.r().bottom - y
+    ))]
+    while y < t.rect.bottom {
+        let Some(range) = t.row_range(y) else {
+            return false;
+        };
+        let (s, e) = (range.start, range.end);
+        proof! { lemma_row_bounds(*t, y as int); }
+        if a[s..e] != b[s..e] {
+            proof! {
+                let j = choose|j: int| 0 <= j < e - s && a@.subrange(s as int, e as int)[j] != b@.subrange(s as int, e as int)[j];
+                assert(a@[s + j] != b@[s + j]);
+                assert(in_rows(*t, s + j, t.r().bottom as int));
+            }
+            return true;
+        }
+        proof! {
+            assert forall|i: int| in_rows(*t, i, y + 1) && 0 <= i < a@.len() && 0 <= i < b@.len()
+                implies a@[i] == b@[i] by {
+                lemma_in_rows_step(*t, i, y as int);
+                if s <= i < e {
+                    assert(a@.subrange(s as int, e as int)[i - s] == b@.subrange(s as int, e as int)[i - s]);
+                }
+            }
+        }
+        y += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1388,5 +1435,55 @@ mod tests {
         assert_eq!(d.union().unwrap().rect(), Rect::new(0, 0, 70, 90));
         d.fold_to_whole();
         assert_eq!(d.len(), 1);
+    }
+}
+
+/// Kani proofs (docs/testing.md §1.2) of what Verus is told to assume in
+/// this module.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The specification given for `std::mem::replace` in `std_specs.rs`
+    /// (`*dest` becomes `src`, the old `*dest` is returned), on the type and
+    /// in the way `Dirty::take_rects` uses it: a `Dirty` of up to two rects is
+    /// replaced by an empty one.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn replace_hands_back_the_old_dirty_and_leaves_the_new_one() {
+        let g = FbGeometry::of_area(Rect::new(0, 0, 4, 4)).unwrap();
+        let mut d = Dirty::new(g);
+        let n: usize = kani::any();
+        kani::assume(n <= 2);
+        let mut marked = [g.whole(); 2];
+        let mut k = 0;
+        while k < n {
+            let r = Rect::new(kani::any(), kani::any(), kani::any(), kani::any());
+            let Some(i) = g.clip(r) else { return };
+            marked[k] = i;
+            d.mark(i);
+            k += 1;
+        }
+
+        let old = std::mem::replace(&mut d, Dirty::new(g));
+        // res == *old(dest)
+        assert!(old.geom == g && old.rects.len() == n);
+        let mut k = 0;
+        while k < n {
+            assert!(old.rects[k] == marked[k]);
+            k += 1;
+        }
+        // *final(dest) == src
+        assert!(d.geom == g && d.rects.is_empty());
+        kani::cover!(n == 2); // the two-rect case is reached
+    }
+
+    /// The same specification on a plain value.
+    #[kani::proof]
+    fn replace_hands_back_the_old_value_and_leaves_the_new_one() {
+        let (a, b): (u64, u64) = (kani::any(), kani::any());
+        let mut dest = a;
+        let res = std::mem::replace(&mut dest, b);
+        assert!(dest == b && res == a);
     }
 }

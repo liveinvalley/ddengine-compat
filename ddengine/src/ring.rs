@@ -20,9 +20,10 @@
 //!
 //! Rules proved by Verus (docs/testing.md §1.1): the first two above, the
 //! folding rule, and which record goes to which index, for any counter value
-//! and any number of records (`publish`). Verus trusts the raw write and
-//! the atomic counter (`write_record`, `store_counter`, `load_counter`);
-//! Kani proves those, as sequential steps (§1.2, the `proofs` module).
+//! and any number of records (`publish`). Verus trusts the four functions
+//! that touch the shared memory through raw pointers (`write_at`, `slot`,
+//! `store_counter`, `counter_atomic`); Kani proves those, as sequential
+//! steps (§1.2, the `proofs` module).
 
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -69,7 +70,10 @@ impl<M: RingMemory> ChangeRing<M> {
         Self { mem, unread: 0 }
     }
 
-    #[verus_verify(external)]
+    /// The counter in the shared memory, as an atomic. Trusted by Verus (it
+    /// does not read raw borrows); Kani proves that this is the buffer's
+    /// counter, aligned and apart from every record.
+    #[verus_verify(external_body)]
     fn counter_atomic(&self) -> &AtomicU32 {
         let p = self.mem.buf().as_ptr();
         // SAFETY: the counter is an aligned u32 inside memory kept alive by
@@ -77,7 +81,6 @@ impl<M: RingMemory> ChangeRing<M> {
         unsafe { AtomicU32::from_ptr(ptr::addr_of_mut!((*p).counter)) }
     }
 
-    #[verus_verify(external)]
     pub fn counter(&self) -> u32 {
         self.counter_atomic().load(Ordering::SeqCst)
     }
@@ -106,7 +109,7 @@ impl<M: RingMemory> ChangeRing<M> {
     /// - the unread count becomes (0 if `consumer_idle`, else what it was)
     ///   plus `written`, saturating at u32::MAX.
     #[verus_spec(written =>
-        with -> out: Ghost<(u32, Seq<(u32, Rect<Fb>)>, Seq<u32>)>
+        with -> out: Ghost<(u32, Seq<(u32, ChangesRecord)>, Seq<u32>)>
         ensures
             final(pending)@.len() == 0,
             final(pending).g() == old(pending).g(),
@@ -118,7 +121,7 @@ impl<M: RingMemory> ChangeRing<M> {
                 &&& written <= Self::MAX_PENDING_BEFORE_UNION
                 &&& writes.len() == written
                 &&& forall|k: int| 0 <= k < written ==> #[trigger] writes[k]
-                        == (idx_after(start, (k + 1) as nat), rects[k])
+                        == (idx_after(start, (k + 1) as nat), blit_spec(rects[k]))
                 &&& forall|k: int| 0 <= k < written ==> 1 <= (#[trigger] writes[k]).0 < MAX_CHANGES_BUF
                 &&& forall|i: int, j: int| 0 <= i < j < written ==> #[trigger] writes[i].0 != #[trigger] writes[j].0
                 &&& stores == if written == 0 { Seq::<u32>::empty() } else { seq![idx_after(start, written as nat)] }
@@ -132,7 +135,7 @@ impl<M: RingMemory> ChangeRing<M> {
             let ghost geom = pending.g();
             // what `out` reports (see the specification)
             let ghost mut start: u32 = 0;
-            let ghost mut writes: Seq<(u32, Rect<Fb>)> = Seq::empty();
+            let ghost mut writes: Seq<(u32, ChangesRecord)> = Seq::empty();
             let ghost mut stores: Seq<u32> = Seq::empty();
         }
         if consumer_idle {
@@ -169,7 +172,7 @@ impl<M: RingMemory> ChangeRing<M> {
                     forall|i: int| 0 <= i < k ==> #[trigger] written_at[i] == idx_after(start, (i + 1) as nat),
                     forall|i: int, j: int| 0 <= i < j < k ==> #[trigger] written_at[i] != #[trigger] written_at[j],
                     writes.len() == k,
-                    forall|i: int| 0 <= i < k ==> #[trigger] writes[i] == (written_at[i], pending@[i].r()),
+                    forall|i: int| 0 <= i < k ==> #[trigger] writes[i] == (written_at[i], blit_spec(pending@[i].r())),
                 decreases pending@.len() - k
             ))]
             while k < pending.len() {
@@ -201,38 +204,43 @@ impl<M: RingMemory> ChangeRing<M> {
     }
 
     /// The counter as winvnc last saw it (any value).
-    #[verus_verify(external_body)]
     fn load_counter(&self) -> u32 {
         self.counter_atomic().load(Ordering::Relaxed)
     }
 
-    /// Writes record `index`. The `requires` is what makes the write sound;
-    /// Verus checks it at every call.
-    /// The record (`blit_record`) is proved by Verus; the address (`slot`) and
-    /// the write itself by Kani (the `proofs` module below).
-    /// `log_out` is `log_in` with this write appended: a ghost record of the
-    /// writes, which is how `publish` states what it wrote.
+    /// Writes record `index`: the blit of `r` (`blit_record`) at `slot(index)`.
+    /// The `requires` is what makes the write sound; Verus checks it at every
+    /// call. `log_out` is `log_in` with this write appended: a ghost record
+    /// of the writes, which is how `publish` states what it wrote.
     // The `()` at the end carries the ghost output under Verus.
     #[allow(clippy::unused_unit)]
-    #[verus_verify(external_body)]
     #[verus_spec(
-        with Ghost(log_in): Ghost<Seq<(u32, Rect<Fb>)>> -> log_out: Ghost<Seq<(u32, Rect<Fb>)>>
+        with Ghost(log_in): Ghost<Seq<(u32, ChangesRecord)>> -> log_out: Ghost<Seq<(u32, ChangesRecord)>>
         requires 1 <= index < MAX_CHANGES_BUF
-        ensures log_out@ == log_in.push((index, r))
+        ensures log_out@ == log_in.push((index, blit_spec(r)))
     )]
     fn write_record(&self, index: u32, r: Rect<Fb>) {
         let rec = blit_record(r);
-        // SAFETY: `slot` is a valid, aligned place for one record inside
-        // memory kept alive by self.mem; single producer (see `new`).
-        unsafe { ptr::write(self.slot(index), rec) };
-        proof_with!(|= Ghost::assume_new());
+        let p = self.slot(index);
+        proof_decl! { let ghost mut log = log_in; }
+        // SAFETY: `p` is a valid, aligned place for one record inside memory
+        // kept alive by self.mem (`slot`); single producer (see `new`).
+        unsafe {
+            proof_with!(Ghost(log_in) => Ghost(log_after));
+            let () = write_at(p, rec);
+            proof! { log = log_after; }
+        }
+        proof_with!(|= Ghost(log));
         ()
     }
 
     /// Where record `index` lives in the shared memory. Kani proves that for
     /// 1 <= index < MAX_CHANGES_BUF this is a record-sized, aligned place
     /// inside the buffer, clear of the counter, of slot 0 and of every other slot.
-    #[verus_verify(external)]
+    /// (Trusted by Verus, which does not read raw borrows: what it is told is
+    /// that the result is the slot of `index`.)
+    #[verus_verify(external_body)]
+    #[verus_spec(p => ensures 1 <= index < MAX_CHANGES_BUF ==> is_slot(p) && slot_index(p) == index)]
     fn slot(&self, index: u32) -> *mut ChangesRecord {
         let base = self.mem.buf().as_ptr();
         // SAFETY: only an address is computed, not dereferenced; `base` points
@@ -273,14 +281,28 @@ fn next_index(counter: u32) -> u32 {
     }
 }
 
-/// The record that announces `r` (a plain blit).
-#[verus_spec(rec =>
-    ensures
-        rec.kind == RecordType::Blit as u32,
-        rec.rect.left == r.left, rec.rect.top == r.top,
-        rec.rect.right == r.right, rec.rect.bottom == r.bottom,
-        rec.point.x == 0, rec.point.y == 0,
+/// Writes one record at `p`. The one raw write of this module: trusted by
+/// Verus, proved by Kani (that record, and no other, changes).
+///
+/// # Safety
+/// `p` must be valid and aligned for a write of one `ChangesRecord`, with no
+/// other access to it during the call.
+#[allow(clippy::unused_unit)]
+#[verus_verify(external_body)]
+#[verus_spec(
+    with Ghost(log_in): Ghost<Seq<(u32, ChangesRecord)>> -> log_out: Ghost<Seq<(u32, ChangesRecord)>>
+    requires is_slot(p)
+    ensures log_out@ == log_in.push((slot_index(p), rec))
 )]
+unsafe fn write_at(p: *mut ChangesRecord, rec: ChangesRecord) {
+    // SAFETY: the caller's contract
+    unsafe { ptr::write(p, rec) };
+    proof_with!(|= Ghost::assume_new());
+    ()
+}
+
+/// The record that announces `r` (a plain blit).
+#[verus_spec(rec => ensures rec == blit_spec(r))]
 fn blit_record(r: Rect<Fb>) -> ChangesRecord {
     ChangesRecord {
         kind: RecordType::Blit as u32,
@@ -315,6 +337,21 @@ pub open spec fn rects_to_write(p: Seq<Inside>, g: FbGeometry, unread: u32) -> S
         seq![join_all(p)]
     } else {
         p.map_values(|i: Inside| i.r())
+    }
+}
+
+/// `p` is the place of a record 1 ..= MAX_CHANGES_BUF-1 of a ring's buffer,
+/// and which one. Not defined to Verus: `slot` says so of its result (proved
+/// by Kani), and `write_at` requires it.
+pub uninterp spec fn is_slot(p: *mut ChangesRecord) -> bool;
+pub uninterp spec fn slot_index(p: *mut ChangesRecord) -> u32;
+
+/// What `blit_record` returns.
+pub open spec fn blit_spec(r: Rect<Fb>) -> ChangesRecord {
+    ChangesRecord {
+        kind: RecordType::Blit as u32,
+        rect: AbiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        point: AbiPoint { x: 0, y: 0 },
     }
 }
 
@@ -543,8 +580,8 @@ pub(crate) mod tests {
 }
 
 /// Kani proofs (docs/testing.md §1.2) of what Verus trusts in this module:
-/// the bodies of `write_record`, `store_counter` and `load_counter`, and
-/// `slot`. Each assumes exactly the `requires` Verus proves at the call.
+/// the bodies of `write_at`, `slot`, `store_counter` and `counter_atomic`.
+/// Each assumes exactly the `requires` Verus proves at the call.
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -613,8 +650,52 @@ mod proofs {
         assert!(at + size <= o || o + size <= at);
     }
 
-    /// `write_record`'s body, under its `requires`: the write is valid (in
-    /// bounds, aligned, to live memory).
+    /// `counter_atomic` is the buffer's counter: at the start of the buffer,
+    /// aligned for an atomic, and ending before the first record.
+    #[kani::proof]
+    fn the_atomic_is_the_counter_of_the_buffer() {
+        let ring = ring();
+        let base = BUF.0.get() as usize;
+        let at = ring.counter_atomic() as *const AtomicU32 as usize;
+        assert!(at == base + std::mem::offset_of!(ChangesBuf, counter));
+        assert!(at % align_of::<AtomicU32>() == 0);
+        assert!(at + size_of::<AtomicU32>() <= base + std::mem::offset_of!(ChangesBuf, pointrect));
+    }
+
+    fn any_record() -> ChangesRecord {
+        ChangesRecord {
+            kind: kani::any(),
+            rect: AbiRect {
+                left: kani::any(),
+                top: kani::any(),
+                right: kani::any(),
+                bottom: kani::any(),
+            },
+            point: AbiPoint {
+                x: kani::any(),
+                y: kani::any(),
+            },
+        }
+    }
+
+    /// `write_at`, the one raw write: at a valid place for a record, it puts
+    /// exactly the record it is given there and changes no neighbour. Any
+    /// record, any contents before, any of three adjacent places.
+    #[kani::proof]
+    fn write_at_writes_that_record_and_no_other() {
+        let mut recs = [any_record(), any_record(), any_record()];
+        let before = recs;
+        let (k, other): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(k < 3 && other < 3 && other != k);
+        let rec = any_record();
+        // SAFETY: a place inside `recs`, which nothing else uses
+        unsafe { write_at(ptr::addr_of_mut!(recs[k]), rec) };
+        assert!(recs[k] == rec);
+        assert!(recs[other] == before[other]);
+    }
+
+    /// `write_record` on the real buffer, under its `requires`: the write is
+    /// valid (in bounds, aligned, to live memory).
     #[kani::proof]
     fn write_record_is_a_valid_write() {
         let ring = ring();
@@ -630,6 +711,5 @@ mod proofs {
         let c = any_valid_index();
         ring.store_counter(c);
         assert!(ring.load_counter() == c);
-        assert!(ring.counter() == c);
     }
 }

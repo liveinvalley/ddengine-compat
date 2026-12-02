@@ -3,7 +3,8 @@
 // See LICENSE for terms.
 
 //! Verus specifications of std functions that `vstd` does not specify
-//! (docs/testing.md §1.1). They are trusted: Verus takes them as given.
+//! (docs/testing.md §1.1). They are trusted: Verus takes them as given. Kani
+//! checks them on the types they are used with (§1.2).
 //! Erased from a normal build.
 
 use vstd::prelude::*;
