@@ -4,7 +4,8 @@
 # See LICENSE for terms.
 #
 # Build check from Linux, macOS or the dev container: unit tests and clippy on
-# this host, then the DLL and ddtest for Windows, x64 and x86 (cross-linked
+# this host, clippy on the Windows modules (when the x86_64-pc-windows-gnu
+# target is installed), then the DLL and ddtest for Windows, x64 and x86 (cross-linked
 # with zig through cargo-zigbuild), and the export check. Output: out/.
 #
 # Needs: a rustup toolchain with clippy, python3 with ziglang, cargo-zigbuild
@@ -27,6 +28,16 @@ mkdir -p "$OUT"
 echo "unit tests + clippy (host)..."
 cargo test -q
 cargo clippy -q --all-targets -- -D warnings
+
+# The Windows modules are not compiled for this host, so clippy above does
+# not see them; lint them for a Windows target when one is installed (CI
+# does it with the MSVC target either way).
+if rustup target list --installed | grep -qx x86_64-pc-windows-gnu; then
+  echo "clippy (Windows modules)..."
+  cargo clippy -q --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+else
+  echo "clippy (Windows modules): skipped, x86_64-pc-windows-gnu is not installed" >&2
+fi
 
 build() {  # rust-target dll-name exe-name
   local extra=()

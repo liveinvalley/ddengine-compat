@@ -127,9 +127,8 @@ impl MappedView {
         // confirms the length before the region is handed out, and the view
         // stays mapped until this value is dropped. This is the one place
         // that vouches for the memory (`Region::new`).
-        let view = MappedView {
-            region: unsafe { Region::new(base, len) },
-        }; // unmapped again on every path below
+        let region = unsafe { Region::new(base, len) };
+        let view = MappedView { region }; // unmapped again on every path below
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `info` is a valid buffer of the size given
         let got = unsafe {
