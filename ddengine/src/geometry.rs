@@ -385,6 +385,8 @@ impl Inside {
     #[verus_spec(o =>
         ensures match o {
             Some(rg) => self.r().top <= y < self.r().bottom
+                && rg.start == row_start(*self, y as int)
+                && rg.end == rg.start + row_len(*self)
                 && rg.start < rg.end
                 && self.g().w() * 4 * y <= rg.start
                 && rg.end <= self.g().w() * 4 * (y + 1)
@@ -802,6 +804,90 @@ pub closed spec fn reads_inside(l: Rect<Local>, c: ClippedRect) -> bool {
         && l.top <= c.src_y && c.src_y + (f.bottom - f.top) <= l.bottom
 }
 
+impl FbGeometry {
+    pub open spec fn bytes_spec(&self) -> int {
+        self.w() * 4 * self.h()
+    }
+}
+
+/// Where row `y` of `r` starts in a framebuffer-sized buffer, and its length.
+pub open spec fn row_start(r: Inside, y: int) -> int {
+    r.g().w() * 4 * y + r.r().left * 4
+}
+pub open spec fn row_len(r: Inside) -> int {
+    (r.r().right - r.r().left) * 4
+}
+
+/// Byte `i` lies in one of the rows of `r` above row `upto`.
+pub open spec fn in_rows(r: Inside, i: int, upto: int) -> bool {
+    exists|y: int| r.r().top <= y < upto && #[trigger] row_start(r, y) <= i < row_start(r, y) + row_len(r)
+}
+
+/// Row y of `r` lies inside the buffer, after every earlier row.
+proof fn lemma_row_bounds(r: Inside, y: int)
+    requires
+        r.r().top <= y < r.r().bottom,
+        0 <= r.r().left < r.r().right <= r.g().w(),
+        0 <= r.r().top, r.r().bottom <= r.g().h(),
+    ensures
+        0 <= row_start(r, y),
+        row_start(r, y) + row_len(r) <= r.g().bytes_spec(),
+        forall|z: int| r.r().top <= z < y ==> #[trigger] row_start(r, z) + row_len(r) <= row_start(r, y),
+{
+    let s = r.g().w() * 4;
+    lemma_row_in_buffer(s, y, r.g().h());
+    assert forall|z: int| r.r().top <= z < y implies #[trigger] row_start(r, z) + row_len(r) <= row_start(r, y) by {
+        assert(s * z + s <= s * y) by (nonlinear_arith) requires 0 <= s, z < y;
+    }
+}
+
+/// Adding row y: byte i is in the first y+1 rows exactly when it is in the
+/// first y rows or in row y.
+proof fn lemma_in_rows_step(r: Inside, i: int, y: int)
+    requires r.r().top <= y,
+    ensures
+        in_rows(r, i, y + 1) == (in_rows(r, i, y) || (row_start(r, y) <= i < row_start(r, y) + row_len(r))),
+{
+    if in_rows(r, i, y + 1) {
+        let z = choose|z: int| r.r().top <= z < y + 1 && #[trigger] row_start(r, z) <= i < row_start(r, z) + row_len(r);
+        if z < y {
+            assert(in_rows(r, i, y));
+        }
+    }
+    if row_start(r, y) <= i < row_start(r, y) + row_len(r) {
+        assert(in_rows(r, i, y + 1));
+    }
+}
+
+/// Where the source row for framebuffer row `y` of `cr` starts in `src`.
+pub closed spec fn src_start(cr: ClippedRect, pitch: int, y: int) -> int {
+    (cr.src_y + (y - cr.fb_spec().r().top)) * pitch + cr.src_x * 4
+}
+
+/// What `copy_clipped` checks: the origin is not negative, every source row
+/// lies inside a source of `src_len` bytes, and `dst` holds the framebuffer.
+pub closed spec fn clipped_fits(cr: ClippedRect, pitch: int, src_len: int, dst_len: int) -> bool {
+    let f = cr.fb_spec();
+    &&& cr.src_x >= 0 && cr.src_y >= 0
+    &&& dst_len >= f.g().bytes_spec()
+    &&& src_start(cr, pitch, f.r().bottom - 1) + row_len(f) <= src_len
+}
+
+/// Every source row lies inside the source when the last one does.
+proof fn lemma_src_row_bounds(cr: ClippedRect, pitch: int, src_len: int, y: int)
+    requires
+        cr.fb_spec().r().top <= y < cr.fb_spec().r().bottom,
+        cr.src_x >= 0, cr.src_y >= 0, pitch >= 0,
+        src_start(cr, pitch, cr.fb_spec().r().bottom - 1) + row_len(cr.fb_spec()) <= src_len,
+    ensures
+        0 <= (cr.src_y + (y - cr.fb_spec().r().top)) * pitch,
+        src_start(cr, pitch, y) + row_len(cr.fb_spec()) <= src_len,
+{
+    let (a, b) = (cr.src_y + (y - cr.fb_spec().r().top), cr.src_y + (cr.fb_spec().r().bottom - 1 - cr.fb_spec().r().top));
+    assert(a * pitch <= b * pitch) by (nonlinear_arith) requires 0 <= a <= b, pitch >= 0;
+    assert(0 <= a * pitch) by (nonlinear_arith) requires 0 <= a, pitch >= 0;
+}
+
 /// Row y of a buffer of h rows of s bytes ends inside the buffer.
 proof fn lemma_row_in_buffer(s: int, y: int, h: int)
     requires 0 <= s, 0 <= y < h,
@@ -814,28 +900,156 @@ proof fn lemma_row_in_buffer(s: int, y: int, h: int)
 
 } // verus!
 
-/// Copies the rows of `r` between two framebuffer-sized buffers.
-pub fn copy_rows(dst: &mut [u8], src: &[u8], r: &Inside) {
-    for y in r.rows() {
-        let Some(range) = r.row_range(y) else {
-            continue;
-        };
-        dst[range.clone()].copy_from_slice(&src[range]);
+/// Copies the rows of `r` between two framebuffer-sized buffers. Returns
+/// false, and copies nothing, when either buffer is shorter than the
+/// framebuffer.
+#[must_use]
+#[verus_spec(ok =>
+    ensures
+        ok == (old(dst)@.len() >= r.g().bytes_spec() && src@.len() >= r.g().bytes_spec()),
+        final(dst)@.len() == old(dst)@.len(),
+        !ok ==> final(dst)@ == old(dst)@,
+        ok ==> forall|i: int| 0 <= i < final(dst)@.len() ==> #[trigger] final(dst)@[i]
+            == if in_rows(*r, i, r.r().bottom as int) { src@[i] } else { old(dst)@[i] },
+)]
+pub fn copy_rows(dst: &mut [u8], src: &[u8], r: &Inside) -> bool {
+    let n = r.geom.bytes();
+    if dst.len() < n || src.len() < n {
+        return false;
     }
+    proof! {
+        use_type_invariant(r);
+        use_type_invariant(&r.geom);
+    }
+    let mut y = r.rect.top;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            r.r().top <= y <= r.r().bottom,
+            dst@.len() == old(dst)@.len(),
+            dst@.len() >= r.g().bytes_spec(), src@.len() >= r.g().bytes_spec(),
+            0 <= r.r().left < r.r().right <= r.g().w(),
+            0 <= r.r().top < r.r().bottom <= r.g().h(),
+            forall|i: int| 0 <= i < dst@.len() ==> #[trigger] dst@[i]
+                == if in_rows(*r, i, y as int) { src@[i] } else { old(dst)@[i] },
+        decreases r.r().bottom - y
+    ))]
+    while y < r.rect.bottom {
+        let Some(range) = r.row_range(y) else {
+            return true;
+        };
+        let (a, b) = (range.start, range.end);
+        proof! {
+            lemma_row_bounds(*r, y as int);
+            assert(a == row_start(*r, y as int) && b == row_start(*r, y as int) + row_len(*r));
+        }
+        dst[a..b].copy_from_slice(&src[a..b]);
+        proof! {
+            assert forall|i: int| 0 <= i < dst@.len() implies #[trigger] dst@[i]
+                == if in_rows(*r, i, y + 1) { src@[i] } else { old(dst)@[i] } by {
+                lemma_in_rows_step(*r, i, y as int);
+            }
+        }
+        y += 1;
+    }
+    true
 }
 
 /// Copies one clipped rect from a source image with its own row pitch (e.g. a
 /// mapped D3D11 staging texture, RowPitch >= width*4) into a framebuffer-sized
-/// buffer. Source origin is (cr.src_x, cr.src_y).
-pub fn copy_clipped(dst: &mut [u8], src: &[u8], src_pitch: usize, cr: &ClippedRect) {
-    let row_bytes = cr.fb.rect.width() as usize * 4;
-    for (i, y) in cr.fb.rows().enumerate() {
-        let Some(range) = cr.fb.row_range(y) else {
-            continue;
-        };
-        let s = (cr.src_y as usize + i) * src_pitch + cr.src_x as usize * 4;
-        dst[range].copy_from_slice(&src[s..s + row_bytes]);
+/// buffer. Source origin is (cr.src_x, cr.src_y). Returns false, and copies
+/// nothing, when the source rows do not lie inside `src` (the origin, the
+/// pitch and the image come from Windows) or `dst` is shorter than the
+/// framebuffer.
+#[must_use]
+#[verus_spec(ok =>
+    ensures
+        ok == clipped_fits(*cr, src_pitch as int, src@.len() as int, old(dst)@.len() as int),
+        final(dst)@.len() == old(dst)@.len(),
+        !ok ==> final(dst)@ == old(dst)@,
+        ok ==> forall|y: int, j: int| cr.fb_spec().r().top <= y < cr.fb_spec().r().bottom && 0 <= j < row_len(cr.fb_spec())
+            ==> #[trigger] final(dst)@[row_start(cr.fb_spec(), y) + j] == src@[src_start(*cr, src_pitch as int, y) + j],
+        ok ==> forall|i: int| 0 <= i < final(dst)@.len() && !in_rows(cr.fb_spec(), i, cr.fb_spec().r().bottom as int)
+            ==> #[trigger] final(dst)@[i] == old(dst)@[i],
+)]
+pub fn copy_clipped(dst: &mut [u8], src: &[u8], src_pitch: usize, cr: &ClippedRect) -> bool {
+    proof! {
+        use_type_invariant(&cr.fb);
+        use_type_invariant(&cr.fb.geom);
     }
+    let fb = &cr.fb;
+    if cr.src_x < 0 || cr.src_y < 0 || dst.len() < fb.geom.bytes() {
+        return false;
+    }
+    let row_bytes = fb.rect.width() as usize * 4;
+    let rows = fb.rect.height() as usize;
+    let src_len = src.len();
+    // offset of the end of the last source row, if it fits in usize
+    let end = match (cr.src_y as usize + rows - 1).checked_mul(src_pitch) {
+        Some(v) => match (cr.src_x as usize).checked_mul(4) {
+            Some(x) => match v.checked_add(x) {
+                Some(v) => v.checked_add(row_bytes),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    };
+    match end {
+        Some(end) if end <= src_len => {}
+        _ => return false,
+    }
+    let top = fb.rect.top;
+    let mut y = top;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            fb == cr.fb_spec(),
+            top == fb.r().top <= y <= fb.r().bottom,
+            row_bytes == row_len(*fb),
+            dst@.len() == old(dst)@.len(),
+            dst@.len() >= fb.g().bytes_spec(),
+            0 <= fb.r().left < fb.r().right <= fb.g().w(),
+            0 <= fb.r().top < fb.r().bottom <= fb.g().h(),
+            clipped_fits(*cr, src_pitch as int, src@.len() as int, old(dst)@.len() as int),
+            cr.src_x >= 0, cr.src_y >= 0,
+            src_len == src@.len(),
+            forall|z: int, j: int| fb.r().top <= z < y && 0 <= j < row_len(*fb)
+                ==> #[trigger] dst@[row_start(*fb, z) + j] == src@[src_start(*cr, src_pitch as int, z) + j],
+            forall|i: int| 0 <= i < dst@.len() && !in_rows(*fb, i, y as int)
+                ==> #[trigger] dst@[i] == old(dst)@[i],
+        decreases fb.r().bottom - y
+    ))]
+    while y < fb.rect.bottom {
+        let Some(range) = fb.row_range(y) else {
+            return true;
+        };
+        proof! {
+            lemma_row_bounds(*fb, y as int);
+            lemma_src_row_bounds(*cr, src_pitch as int, src@.len() as int, y as int);
+        }
+        let row = cr.src_y as usize + (y - top) as usize;
+        proof! {
+            assert(row as int == cr.src_y + (y - top));
+            assert((row as int) * (src_pitch as int) + cr.src_x * 4 + row_len(*fb) <= src@.len());
+        }
+        let s = row * src_pitch + cr.src_x as usize * 4;
+        proof! { assert(s == src_start(*cr, src_pitch as int, y as int)); }
+        let (a, b) = (range.start, range.end);
+        dst[a..b].copy_from_slice(&src[s..s + row_bytes]);
+        proof! {
+            assert forall|z: int, j: int| fb.r().top <= z < y + 1 && 0 <= j < row_len(*fb)
+                implies #[trigger] dst@[row_start(*fb, z) + j] == src@[src_start(*cr, src_pitch as int, z) + j] by {
+                if z < y {
+                    assert(row_start(*fb, z) + j < a);
+                }
+            }
+            assert forall|i: int| 0 <= i < dst@.len() && !in_rows(*fb, i, y + 1)
+                implies #[trigger] dst@[i] == old(dst)@[i] by {
+                lemma_in_rows_step(*fb, i, y as int);
+            }
+        }
+        y += 1;
+    }
+    true
 }
 
 /// Compares `r` between two framebuffer-sized buffers in tiles of `tile` px
@@ -977,7 +1191,11 @@ mod tests {
         let g = fb(w, 4);
         let src = vec![7u8; g.bytes()];
         let mut dst = vec![0u8; g.bytes()];
-        copy_rows(&mut dst, &src, &g.clip(Rect::new(2, 1, 5, 3)).unwrap());
+        assert!(copy_rows(
+            &mut dst,
+            &src,
+            &g.clip(Rect::new(2, 1, 5, 3)).unwrap()
+        ));
         let px = |x: i32, y: i32, c: i32| dst[((y * w + x) * 4 + c) as usize];
         assert_eq!(px(2, 1, 0), 7);
         assert_eq!(px(1, 1, 3), 0);
@@ -1004,7 +1222,7 @@ mod tests {
             src_x: 2,
             src_y: 1,
         };
-        copy_clipped(&mut dst, &src, pitch, &cr);
+        assert!(copy_clipped(&mut dst, &src, pitch, &cr));
         for y in 0..10 {
             for x in 0..10 {
                 let p = &dst[((y * 10 + x) * 4) as usize..][..4];
@@ -1130,6 +1348,34 @@ mod tests {
             rects(&diff_tiles(&a, &b, &r, 1)),
             vec![Rect::new(129, 69, 130, 70)]
         );
+    }
+
+    #[test]
+    fn geo_14_copies_refuse_buffers_that_do_not_fit_and_copy_nothing() {
+        let g = fb(8, 4);
+        let r = g.clip(Rect::new(2, 1, 5, 3)).unwrap();
+        let src = vec![7u8; g.bytes()];
+        let mut dst = vec![0u8; g.bytes()];
+        assert!(!copy_rows(&mut dst, &src[..g.bytes() - 1], &r));
+        assert!(!copy_rows(&mut dst[..g.bytes() - 1], &src, &r));
+        assert!(dst.iter().all(|&b| b == 0));
+
+        // copy_clipped: 3x2 px at source origin (1, 1), pitch 16 (4 px)
+        let cr = |x, y| ClippedRect {
+            fb: r,
+            src_x: x,
+            src_y: y,
+        };
+        let pitch = 16;
+        let need = (1 + 2 - 1) * pitch + 4 + 3 * 4; // end of the last source row
+        let img = vec![9u8; need];
+        assert!(!copy_clipped(&mut dst, &img[..need - 1], pitch, &cr(1, 1)));
+        assert!(!copy_clipped(&mut dst, &img, pitch, &cr(-1, 1)));
+        assert!(!copy_clipped(&mut dst, &img, pitch, &cr(1, -1)));
+        assert!(!copy_clipped(&mut dst, &img, usize::MAX, &cr(1, 1))); // overflows
+        assert!(dst.iter().all(|&b| b == 0));
+        assert!(copy_clipped(&mut dst, &img, pitch, &cr(1, 1)));
+        assert_eq!(dst.iter().filter(|&&b| b == 9).count(), 3 * 2 * 4);
     }
 
     #[test]
