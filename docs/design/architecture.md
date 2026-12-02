@@ -226,7 +226,8 @@ Rules that would otherwise live in comments are part of the types, so breaking t
 | Coordinate systems are not mixed up | `Rect<Desktop>`, `Rect<Fb>`, `Rect<Local>`. Conversions are named functions |
 | A pixel copy stays inside the framebuffer | `Inside` can only be made by `FbGeometry::clip` / `whole`. The copy functions take `&Inside` |
 | Nothing empty or out of range reaches the change ring | `Dirty` only accepts `Inside` |
-| A framebuffer has a positive width and height | `FbGeometry::of_area` returns `Option` |
+| The rects to publish all belong to one framebuffer | `Dirty` is made for one `FbGeometry`; a rect of another one makes it the whole framebuffer |
+| A framebuffer has a positive width and height, lies within the coordinate range and fits in memory | `FbGeometry::of_area` checks all three and returns `Option` |
 | A retry deadline exists only while a retry is pending | `enum Duplications { Live, Recreate { at, backoff_ms } }` |
 | The black-frame count exists only while the first frame is awaited | `enum FrameState { AwaitingFirst { black_skips }, Streaming }` |
 | Tick arithmetic wraps; "never" is not a tick value | `Tick` offers only wrapping operations. "Never" is `Option<Tick>` |

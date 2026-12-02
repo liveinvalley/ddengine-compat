@@ -166,7 +166,12 @@ impl Running {
         if prim_only {
             dlog!("note: primonly is ignored, winvnc always expects the virtual screen");
         }
-        let geom = FbGeometry::of_area(a).ok_or(StartError::Failed)?;
+        let Some(geom) = FbGeometry::of_area(a) else {
+            dlog!(
+                "cannot capture this area: empty, outside -32768..32767, or too large for memory"
+            );
+            return Err(StartError::Failed);
+        };
 
         let shared = Arc::new(Shared {
             fb_lock: Arc::new(FbLock::new(())),
@@ -454,7 +459,7 @@ fn run(seed: Seed) {
             overlay,
             ring,
             session,
-            pending: Dirty::new(),
+            pending: Dirty::new(geom),
             pointer_dirty: false,
         },
         desktop: InputDesktop::new(),
@@ -691,7 +696,7 @@ impl CaptureState {
             };
             any_dup = true;
             let c = &mut self.canvas;
-            let mut rects = Dirty::new();
+            let mut rects = Dirty::new(c.geom);
             let a = d.acquire_into(timeout, &c.geom, o.desk, &mut c.clean, &mut rects);
             if a.pointer_moved {
                 c.pointer_dirty = true;
@@ -721,7 +726,7 @@ impl CaptureState {
     // ---------------------------------------------------------------- gdi
     fn gdi_capture(&mut self, r: &Inside, mode: GdiMode) -> bool {
         let c = &mut self.canvas;
-        let mut changed = Dirty::new();
+        let mut changed = Dirty::new(c.geom);
         if !self.gdi.capture(r, mode, &mut c.clean, &mut changed) {
             return false;
         }

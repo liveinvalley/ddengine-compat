@@ -29,6 +29,7 @@ pub mod geometry;
 pub mod log;
 pub mod ring;
 pub mod slot;
+mod std_specs;
 
 #[cfg(windows)]
 pub mod win;
