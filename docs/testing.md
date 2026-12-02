@@ -110,7 +110,7 @@ What to know when changing the code:
 
 What these proofs do not say: anything about two threads (Kani treats the atomic store and the fences as sequential steps), or about the mapping behind `RingMemory::buf` in `win/`. The pixel loops (`copy_rows`, `copy_clipped`, `diff_tiles`) and `Tick::elapsed` are neither verified by Verus nor proved by Kani yet.
 
-An earlier trial used Kani alone (branch `kani-proofs`, not merged): it proved the same properties of `deadline`, `next_index` and the geometry as Verus does now, but only for 64 bits, and its row proof depended on the order of the factors in the code.
+An earlier trial used Kani alone ([PR #3](https://github.com/liveinvalley/ddengine-compat/pull/3), closed without merging): it proved the same properties of `deadline`, `next_index` and the geometry as Verus does now, but only for 64 bits, and its row proof depended on the order of the factors in the code.
 
 The unit tests cover the portable modules only. The Windows modules, where the defects that matter would be, are covered by L2 and L3. All unit tests passing says nothing about them.
 
