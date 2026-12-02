@@ -34,6 +34,7 @@ Portable modules build and are unit-tested on any host. The Windows modules are 
 | `geometry` | Rectangles with their coordinate system in the type, the framebuffer geometry, pixel-row copies, tile differences | `Rect<S>`, `FbGeometry`, `Inside`, `Dirty`, `clip_to_framebuffer`, `copy_rows`, `copy_clipped`, `diff_tiles` |
 | `deadline` | Times on the `GetTickCount` clock and the retry backoff | `Tick`, `Deadline`, `next_backoff` |
 | `ring` | Producer side of the change ring | `ChangeRing`, `RingMemory` |
+| `region` | A span of raw memory with its checked length: the only code that writes through the addresses Windows maps | `Region` |
 | `slot` | The one current engine, and what `LockW8` / `UnlockW8` keep per thread | `EngineSlot`, `FbLock`, `HasFbLock` |
 | `log` | `OutputDebugString` and `ddengine.log` | `dlog!` |
 | `win::exports` | The seven exports and `DllMain`. Serialises start and stop, catches panics, pins the DLL when a thread was let go | `StartW8V2`, `StopW8`, `LockW8`, `UnlockW8`, `ShowCursorW8`, `HideCursorW8`, `StartW8` |
@@ -224,6 +225,7 @@ Rules that would otherwise live in comments are part of the types, so breaking t
 | Capture calls are made only on a duplicated output; a half-built duplication cannot exist | `enum Capture { Dxgi(DxgiDup), Gdi }`. `DxgiDup::create` returns a complete value or a `DupError` |
 | A frame is released after the staging texture is unmapped, on every path | `AcquiredFrame` and `Mapped` are guards, and `Mapped` borrows the frame |
 | Coordinate systems are not mixed up | `Rect<Desktop>`, `Rect<Fb>`, `Rect<Local>`. Conversions are named functions |
+| Memory mapped from Windows is used only within its checked length | `Region` pairs the address with the length `MappedView::map` checked; it offers copies that refuse what does not fit, and gives the ring only when it is long enough and aligned |
 | A pixel copy stays inside the framebuffer | `Inside` can only be made by `FbGeometry::clip` / `whole`. The copy functions take `&Inside` |
 | Nothing empty or out of range reaches the change ring | `Dirty` only accepts `Inside` |
 | The rects to publish all belong to one framebuffer | `Dirty` is made for one `FbGeometry`; a rect of another one makes it the whole framebuffer |

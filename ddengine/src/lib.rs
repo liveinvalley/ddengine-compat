@@ -7,7 +7,7 @@
 //! winvnc in docs/spec/ultravnc-ddengine-contract.md.
 //!
 //! Portable modules (built and unit-tested on any host):
-//!   abi, geometry, deadline, ring, slot, log
+//!   abi, geometry, deadline, ring, region, slot, log
 //! Windows modules (`win`): shared session, desktop, gdi, cursor overlay,
 //! capture output (DXGI), engine, and the seven exports with DllMain.
 
@@ -19,7 +19,7 @@
 // sound; the lint keeps that from being forgotten.
 #![warn(clippy::undocumented_unsafe_blocks)]
 // The portable modules forbid unsafe code entirely (`#![forbid(unsafe_code)]`
-// in abi, geometry, deadline, slot); unsafe is confined to ring, win and the
+// in abi, geometry, deadline, slot); unsafe is confined to ring, region, win and the
 // Windows half of log.
 
 pub mod abi;
@@ -27,6 +27,7 @@ pub mod deadline;
 pub mod geometry;
 #[macro_use]
 pub mod log;
+pub mod region;
 pub mod ring;
 pub mod slot;
 mod std_specs;

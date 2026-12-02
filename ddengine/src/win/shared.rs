@@ -42,6 +42,7 @@ use windows::core::PCWSTR;
 use super::util::{wide, win32_code};
 use crate::abi::{self, ChangesBuf};
 use crate::geometry::{FbGeometry, Inside};
+use crate::region::Region;
 use crate::ring::{ChangeRing, RingMemory};
 use crate::slot::FbLock;
 
@@ -50,6 +51,8 @@ use crate::slot::FbLock;
 pub enum CreateError {
     ChangesMapping(u32),
     ChangesView(ViewError),
+    /// The change ring's view cannot hold a `ChangesBuf` (too short or misaligned).
+    ChangesLayout,
     FbMapping(u32),
     FbView(ViewError),
     Event(u32),
@@ -84,6 +87,7 @@ impl fmt::Display for CreateError {
         match self {
             Self::ChangesMapping(e) => write!(f, "CreateFileMapping(changes) failed {e}"),
             Self::ChangesView(e) => write!(f, "MapViewOfFile(changes) {e}"),
+            Self::ChangesLayout => write!(f, "the change ring's view cannot hold the ring"),
             Self::FbMapping(e) => write!(f, "CreateFileMapping(fb) failed {e}"),
             Self::FbView(e) => write!(f, "MapViewOfFile(fb) {e}"),
             Self::Event(e) => write!(f, "CreateEvent failed {e}"),
@@ -91,9 +95,9 @@ impl fmt::Display for CreateError {
     }
 }
 
-/// A mapped view; unmapped on drop.
+/// A mapped view with its checked length; unmapped on drop.
 struct MappedView {
-    base: NonNull<u8>,
+    region: Region,
 }
 // SAFETY: a view is plain memory owned by this value; access is governed by
 // the types that hand it out (ChangeRing, FbWriter).
@@ -119,7 +123,13 @@ impl MappedView {
         };
         let base =
             NonNull::new(a.Value.cast::<u8>()).ok_or_else(|| ViewError::Failed(last_error()))?;
-        let view = MappedView { base }; // unmapped again on every path below
+        // SAFETY: MapViewOfFile mapped `len` bytes at `base`; the check below
+        // confirms the length before the region is handed out, and the view
+        // stays mapped until this value is dropped. This is the one place
+        // that vouches for the memory (`Region::new`).
+        let view = MappedView {
+            region: unsafe { Region::new(base, len) },
+        }; // unmapped again on every path below
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `info` is a valid buffer of the size given
         let got = unsafe {
@@ -148,7 +158,7 @@ impl Drop for MappedView {
         // SAFETY: base came from MapViewOfFile and is unmapped once.
         let _ = unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: self.base.as_ptr().cast(),
+                Value: self.region.base().as_ptr().cast(),
             })
         };
     }
@@ -196,9 +206,18 @@ fn create_event(name: &str) -> windows::core::Result<OwnedHandle> {
     unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.map(owned)
 }
 
+/// The change ring inside the changes view (`Region::init_changes_buf`).
+struct ChangesPtr(NonNull<ChangesBuf>);
+// SAFETY: an address into the changes view, which the session owns; access
+// is governed by ChangeRing (as for MappedView).
+unsafe impl Send for ChangesPtr {}
+// SAFETY: as above
+unsafe impl Sync for ChangesPtr {}
+
 pub struct SharedSession {
+    changes: ChangesPtr,
     // views first: fields drop in declaration order
-    changes_view: MappedView,
+    _changes_view: MappedView,
     fb_view: MappedView,
     geom: FbGeometry,
     _changes_map: OwnedHandle,
@@ -207,11 +226,12 @@ pub struct SharedSession {
     pointer_ev: OwnedHandle,
 }
 
-// SAFETY: the view's base is a valid, page-aligned ChangesBuf for as long as
-// the session (and so the view) lives.
+// SAFETY: `changes` came from `Region::init_changes_buf` on the changes
+// view: long enough and aligned for a ChangesBuf (proved by Kani,
+// docs/testing.md §1.2), and mapped for as long as the session lives.
 unsafe impl RingMemory for SharedSession {
     fn buf(&self) -> NonNull<ChangesBuf> {
-        self.changes_view.base.cast()
+        self.changes.0
     }
 }
 
@@ -233,18 +253,17 @@ impl SharedSession {
             .map_err(|e| CreateError::ChangesMapping(win32_code(&e)))?;
         let changes_view =
             MappedView::map(&changes_map, changes_len).map_err(CreateError::ChangesView)?;
-        // SAFETY: the view is at least changes_len bytes (`MappedView::map`
-        // checked it); zero is a valid ChangesBuf.
-        unsafe {
-            std::ptr::write_bytes(changes_view.base.as_ptr(), 0, changes_len);
-            (*changes_view.base.cast::<ChangesBuf>().as_ptr()).counter = 1; // consumer starts at 1
-        }
+        // zeroed, counter at 1
+        let changes = changes_view
+            .region
+            .init_changes_buf()
+            .map(ChangesPtr)
+            .ok_or(CreateError::ChangesLayout)?;
 
         let fb_map = create_mapping(abi::NAME_BITMAP, fb_len, "framebuffer")
             .map_err(|e| CreateError::FbMapping(win32_code(&e)))?;
         let fb_view = MappedView::map(&fb_map, fb_len).map_err(CreateError::FbView)?;
-        // SAFETY: the view is at least fb_len bytes (`MappedView::map` checked it).
-        unsafe { std::ptr::write_bytes(fb_view.base.as_ptr(), 0, fb_len) };
+        fb_view.region.zero();
 
         let screen_ev =
             create_event(abi::NAME_SCREEN_EV).map_err(|e| CreateError::Event(win32_code(&e)))?;
@@ -252,7 +271,8 @@ impl SharedSession {
             create_event(abi::NAME_POINTER_EV).map_err(|e| CreateError::Event(win32_code(&e)))?;
 
         let session = Arc::new(SharedSession {
-            changes_view,
+            changes,
+            _changes_view: changes_view,
             fb_view,
             geom: *geom,
             _changes_map: changes_map,
@@ -294,7 +314,7 @@ impl FbWriter {
     pub fn lock(&mut self) -> FbLocked<'_> {
         FbLocked {
             _guard: self.lock.lock(),
-            base: self.session.fb_view.base,
+            fb: self.session.fb_view.region,
             geom: self.session.geom,
         }
     }
@@ -304,8 +324,8 @@ impl FbWriter {
 /// framebuffer. Functions that must run under the lock take `&mut FbLocked`.
 pub struct FbLocked<'a> {
     _guard: ReentrantMutexGuard<'a, ()>,
-    base: NonNull<u8>,
-    geom: FbGeometry, // the view is geom.bytes() long
+    fb: Region, // the framebuffer view: at least geom.bytes() long
+    geom: FbGeometry,
 }
 
 impl FbLocked<'_> {
@@ -318,17 +338,14 @@ impl FbLocked<'_> {
                 continue;
             };
             let row = &src[range.clone()]; // bounds-checked against src
-            // SAFETY: `range` ends within geom.bytes() (`Inside::row_range`,
-            // proved by Verus: docs/testing.md §1.1), the length of the view
-            // for this geometry (checked above); the lock is held; no Rust
-            // reference to the view exists, so a raw copy cannot alias one.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr(),
-                    self.base.as_ptr().add(range.start),
-                    row.len(),
-                )
-            };
+            // The lock is held. `write` checks the row against the view's
+            // length: it fits, because the range ends within geom.bytes()
+            // (`Inside::row_range`, proved by Verus) and the view is at least
+            // that long (`MappedView::map`).
+            if !self.fb.write(range.start, row) {
+                dlog!("a framebuffer row lies outside the view, not copied");
+                return;
+            }
         }
     }
 }
