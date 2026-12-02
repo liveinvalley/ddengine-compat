@@ -12,14 +12,18 @@
 //! - `Inside` is a non-empty framebuffer rect that is known to lie inside the
 //!   framebuffer. Only `FbGeometry::clip` / `whole` can make one, so the pixel
 //!   helpers take `&Inside` and need no range checks of their own.
-//! - `Dirty` is the list of rects to publish; it only accepts `Inside`, so an
-//!   empty or out-of-range rect can never reach the change ring.
-//! - `FbGeometry` is only constructible with a positive width and height.
+//! - `Dirty` is the list of rects to publish for one framebuffer; it only
+//!   accepts `Inside`, so an empty or out-of-range rect can never reach the
+//!   change ring.
+//! - `FbGeometry` is only constructible for an area within the coordinate
+//!   range whose framebuffer fits in memory (`of_area` checks both).
 //! - Framebuffer-sized buffers take the geometry (inside `Inside`) instead of
 //!   a stride, so the stride can never disagree with the layout.
 //!
-//! Rules proved by Verus (docs/testing.md §1.1): `Inside` is a type invariant,
-//! and every row of an `Inside` lies inside a framebuffer-sized buffer.
+//! Rules proved by Verus (docs/testing.md §1.1): the three type invariants
+//! (`FbGeometry`, `Inside`, `Dirty`), that every row of an `Inside` lies inside
+//! a framebuffer-sized buffer, and that the functions the Windows modules call
+//! accept any input: none of them has a `requires`.
 //!
 //! Buffers are 32bpp, top-down. This module has no unsafe code.
 
@@ -99,19 +103,20 @@ impl<S: Space> Rect<S> {
     pub fn is_empty(&self) -> bool {
         self.right <= self.left || self.bottom <= self.top
     }
+    /// right - left; wraps when that does not fit in i32 (only for a rect
+    /// from outside, e.g. one Windows reported; never for an `Inside`).
     #[verus_spec(r =>
-        requires i32::MIN <= self.right - self.left <= i32::MAX
-        ensures r == self.right - self.left
+        ensures fits_i32(self.right - self.left) ==> r == self.right - self.left
     )]
     pub fn width(&self) -> i32 {
-        self.right - self.left
+        self.right.wrapping_sub(self.left)
     }
+    /// bottom - top; wraps like `width`.
     #[verus_spec(r =>
-        requires i32::MIN <= self.bottom - self.top <= i32::MAX
-        ensures r == self.bottom - self.top
+        ensures fits_i32(self.bottom - self.top) ==> r == self.bottom - self.top
     )]
     pub fn height(&self) -> i32 {
-        self.bottom - self.top
+        self.bottom.wrapping_sub(self.top)
     }
     /// Intersection; `None` when empty (touching rects do not intersect).
     #[verus_spec(o =>
@@ -139,9 +144,39 @@ impl<S: Space> Rect<S> {
     }
 }
 
+/// Coordinate `a` moved by offset `b`, saturated to i32. The result is exact
+/// unless it leaves i32; saturating then keeps it outside every framebuffer
+/// (0 ..= 65535), so a later `clip` gives the same result as exact arithmetic
+/// would.
+#[verus_spec(r =>
+    requires
+        i32::MIN <= a <= i32::MAX, -0x1_0000_0000 <= b <= 0x1_0000_0000,
+    ensures r == clamp_i32(a + b)
+)]
+fn add_sat(a: i64, b: i64) -> i32 {
+    let v = a + b;
+    if v < i32::MIN as i64 {
+        i32::MIN
+    } else if v > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        v as i32
+    }
+}
+
+/// Whether a desktop coordinate lies within the range Windows keeps the
+/// virtual screen in.
+#[verus_spec(r => ensures r == in_coord(v))]
+// Comparisons, not `RangeInclusive::contains`: Verus reads these directly.
+#[allow(clippy::manual_range_contains)]
+fn is_coord(v: i32) -> bool {
+    -32768 <= v && v <= 32767
+}
+
 /// The framebuffer that covers the desktop rect `area`: 32bpp, top-down, rows
 /// of width*4 bytes without padding (winvnc's layout). Width and height are
-/// positive (see `of_area`).
+/// positive, the corners within -32768 ..= 32767, and the size in bytes fits
+/// in `usize` (see `of_area`).
 #[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbGeometry {
@@ -150,21 +185,30 @@ pub struct FbGeometry {
 
 #[verus_verify]
 impl FbGeometry {
-    /// `None` when the area is empty (nothing could be captured).
-    /// The coordinates are assumed to lie within -32768..=32767 (unchecked
-    /// here; Windows keeps the virtual screen within that range).
+    /// `None` when nothing can be captured: the area is empty, a corner lies
+    /// outside -32768 ..= 32767 (Windows keeps the virtual screen within that
+    /// range), or the framebuffer's size does not fit in `usize` (possible
+    /// only in the 32-bit DLL).
     #[verus_spec(g =>
-        requires
-            in_coord(area.left), in_coord(area.top), in_coord(area.right), in_coord(area.bottom),
         ensures
-            g == if area.empty() { None } else { Some(FbGeometry::of(area)) }
+            g == if area.empty() || !area_ok(area) { None } else { Some(FbGeometry::of(area)) }
     )]
     pub fn of_area(area: Rect<Desktop>) -> Option<Self> {
-        if area.is_empty() {
-            None
-        } else {
-            Some(Self { area })
+        if area.is_empty()
+            || !is_coord(area.left)
+            || !is_coord(area.top)
+            || !is_coord(area.right)
+            || !is_coord(area.bottom)
+        {
+            return None;
         }
+        let w = (area.right - area.left) as usize;
+        let h = (area.bottom - area.top) as usize;
+        let fits = match w.checked_mul(4) {
+            Some(stride) => stride.checked_mul(h).is_some(),
+            None => false,
+        };
+        if fits { Some(Self { area }) } else { None }
     }
     #[verus_spec(r => ensures r == self.area_spec())]
     pub fn area(&self) -> Rect<Desktop> {
@@ -184,13 +228,10 @@ impl FbGeometry {
     pub fn stride(&self) -> usize {
         self.width() as usize * 4
     }
-    /// (Size of a framebuffer-sized buffer. In the 32-bit DLL it can exceed
-    /// usize: docs/known-issues.md, KI-14.)
-    #[verus_spec(r =>
-        requires self.fits()
-        ensures r == self.w() * 4 * self.h()
-    )]
+    /// Size of a framebuffer-sized buffer.
+    #[verus_spec(r => ensures r == self.w() * 4 * self.h())]
     pub fn bytes(&self) -> usize {
+        proof! { use_type_invariant(self); }
         self.stride() * self.height() as usize
     }
     /// The whole framebuffer.
@@ -223,41 +264,57 @@ impl FbGeometry {
             None => None,
         }
     }
-    /// Desktop -> framebuffer coordinates (not clipped).
-    #[verus_spec(
-        requires
-            in_coord(r.left), in_coord(r.top), in_coord(r.right), in_coord(r.bottom)
+    /// Desktop -> framebuffer coordinates (not clipped). Exact while the
+    /// result fits in i32; saturated beyond (see `add_sat`).
+    #[verus_spec(f =>
+        ensures
+            f.left == clamp_i32(r.left - self.area_spec().left),
+            f.top == clamp_i32(r.top - self.area_spec().top),
+            f.right == clamp_i32(r.right - self.area_spec().left),
+            f.bottom == clamp_i32(r.bottom - self.area_spec().top),
     )]
     pub fn to_fb(&self, r: Rect<Desktop>) -> Rect<Fb> {
         proof! { use_type_invariant(self); }
-        let (dx, dy) = (self.area.left, self.area.top);
-        Rect::new(r.left - dx, r.top - dy, r.right - dx, r.bottom - dy)
+        let (dx, dy) = (-(self.area.left as i64), -(self.area.top as i64));
+        Rect::new(
+            add_sat(r.left as i64, dx),
+            add_sat(r.top as i64, dy),
+            add_sat(r.right as i64, dx),
+            add_sat(r.bottom as i64, dy),
+        )
     }
     /// Framebuffer -> desktop coordinates (for GDI, which reads the screen).
-    #[verus_spec(
-        requires
-            -65535 <= r.left <= 65535, -65535 <= r.top <= 65535,
-            -65535 <= r.right <= 65535, -65535 <= r.bottom <= 65535
+    /// Exact while the result fits in i32 (always, for a rect of this
+    /// framebuffer); saturated beyond.
+    #[verus_spec(d =>
+        ensures
+            d.left == clamp_i32(r.left + self.area_spec().left),
+            d.top == clamp_i32(r.top + self.area_spec().top),
+            d.right == clamp_i32(r.right + self.area_spec().left),
+            d.bottom == clamp_i32(r.bottom + self.area_spec().top),
     )]
     pub fn to_desktop(&self, r: Rect<Fb>) -> Rect<Desktop> {
         proof! { use_type_invariant(self); }
-        let (dx, dy) = (self.area.left, self.area.top);
-        Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
+        let (dx, dy) = (self.area.left as i64, self.area.top as i64);
+        Rect::new(
+            add_sat(r.left as i64, dx),
+            add_sat(r.top as i64, dy),
+            add_sat(r.right as i64, dx),
+            add_sat(r.bottom as i64, dy),
+        )
     }
-    /// Where the output whose desktop rect is `output` sits in this framebuffer.
+    /// Where the output whose desktop rect is `output` sits in this
+    /// framebuffer. Exact for any output (the offset is an i64).
     #[verus_spec(p =>
-        requires
-            in_coord(output.left), in_coord(output.top)
         ensures
-            p.off_x == output.left - self.area_spec().left,
-            p.off_y == output.top - self.area_spec().top,
-            -65535 <= p.off_x <= 65535, -65535 <= p.off_y <= 65535
+            p.dx() == output.left - self.area_spec().left,
+            p.dy() == output.top - self.area_spec().top,
     )]
     pub fn placement_of(&self, output: Rect<Desktop>) -> Placement {
         proof! { use_type_invariant(self); }
         Placement {
-            off_x: output.left - self.area.left,
-            off_y: output.top - self.area.top,
+            off_x: output.left as i64 - self.area.left as i64,
+            off_y: output.top as i64 - self.area.top as i64,
         }
     }
 }
@@ -290,11 +347,13 @@ impl Inside {
         &self.geom
     }
     /// Union of two rects inside the same framebuffer is inside it too.
+    /// (Private: `Dirty`, which holds rects of one framebuffer only, is the
+    /// one caller.)
     #[verus_spec(u =>
         requires self.g() == other.g()
         ensures u.g() == self.g(), u.r() == self.r().join(other.r())
     )]
-    pub fn union(&self, other: &Inside) -> Inside {
+    fn union(&self, other: &Inside) -> Inside {
         proof! { use_type_invariant(self); use_type_invariant(other); }
         Inside {
             rect: self.rect.union(&other.rect),
@@ -320,25 +379,30 @@ impl Inside {
             None => None,
         }
     }
-    /// Byte range of row `y` (absolute) of this rect in a framebuffer-sized buffer.
+    /// Byte range of row `y` (absolute) of this rect in a framebuffer-sized
+    /// buffer; `None` when `y` is not one of its rows.
     /// (Stride first, as in `FbGeometry::bytes`.)
-    #[verus_spec(rg =>
-        requires
-            self.r().top <= y < self.r().bottom,
-            self.g().fits(),
-        ensures
-            rg.start < rg.end,
-            self.g().w() * 4 * y <= rg.start,
-            rg.end <= self.g().w() * 4 * (y + 1),
-            rg.end <= self.g().w() * 4 * self.g().h(),
+    #[verus_spec(o =>
+        ensures match o {
+            Some(rg) => self.r().top <= y < self.r().bottom
+                && rg.start < rg.end
+                && self.g().w() * 4 * y <= rg.start
+                && rg.end <= self.g().w() * 4 * (y + 1)
+                && rg.end <= self.g().w() * 4 * self.g().h(),
+            None => !(self.r().top <= y < self.r().bottom),
+        }
     )]
-    pub fn row_range(&self, y: i32) -> std::ops::Range<usize> {
+    pub fn row_range(&self, y: i32) -> Option<std::ops::Range<usize>> {
+        if y < self.rect.top || y >= self.rect.bottom {
+            return None;
+        }
         proof! {
             use_type_invariant(self);
+            use_type_invariant(&self.geom);
             lemma_row_in_buffer(self.geom.w() * 4, y as int, self.geom.h());
         }
         let start = self.geom.stride() * y as usize + self.rect.left as usize * 4;
-        start..start + self.rect.width() as usize * 4
+        Some(start..start + self.rect.width() as usize * 4)
     }
     #[verus_spec(r => ensures r.start == self.r().top, r.end == self.r().bottom)]
     pub fn rows(&self) -> std::ops::Range<i32> {
@@ -346,86 +410,171 @@ impl Inside {
     }
 }
 
-/// Rects to publish to the change ring: only proven-inside, non-empty rects.
+/// Rects to publish to the change ring, all of one framebuffer: only
+/// proven-inside, non-empty rects.
 #[verus_verify]
-#[derive(Default, Debug)]
-pub struct Dirty(Vec<Inside>);
+#[derive(Debug)]
+pub struct Dirty {
+    geom: FbGeometry,
+    rects: Vec<Inside>,
+}
 
 #[verus_verify]
 impl Dirty {
-    #[verus_spec(d => ensures d@.len() == 0)]
-    pub fn new() -> Self {
-        Self(Vec::new())
+    #[verus_spec(d => ensures d@.len() == 0, d.g() == geom)]
+    pub fn new(geom: FbGeometry) -> Self {
+        Self {
+            geom,
+            rects: Vec::new(),
+        }
     }
-    #[verus_spec(ensures final(self)@ == old(self)@.push(r))]
+    #[verus_spec(r => ensures *r == self.g())]
+    pub fn geometry(&self) -> &FbGeometry {
+        &self.geom
+    }
+    /// Adds `r`. A rect of another framebuffer (none exists while the
+    /// engine runs one geometry) is not dropped silently: everything is
+    /// replaced by the whole framebuffer, which over-reports but never loses
+    /// a change.
+    #[verus_spec(
+        ensures
+            final(self).g() == old(self).g(),
+            r.g() == old(self).g() ==> final(self)@ == old(self)@.push(r),
+            r.g() != old(self).g() ==> final(self)@.len() == 1
+                && final(self)@[0].r() == old(self).g().bounds_spec(),
+    )]
     pub fn mark(&mut self, r: Inside) {
-        self.0.push(r);
+        if r.geom.same_as(&self.geom) {
+            let mut rects = self.take_rects();
+            rects.push(r);
+            self.put_rects(rects);
+        } else {
+            self.fold_to_whole();
+        }
     }
     #[verus_spec(b => ensures b == (self@.len() == 0))]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.rects.is_empty()
     }
     #[verus_spec(n => ensures n == self@.len())]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.rects.len()
     }
     #[verus_spec(r => requires k < self@.len() ensures r == self@[k as int])]
     pub fn get(&self, k: usize) -> Inside {
-        self.0[k]
+        self.rects[k]
     }
     #[verus_verify(external)]
     pub fn iter(&self) -> impl Iterator<Item = &Inside> {
-        self.0.iter()
+        self.rects.iter()
     }
-    /// Replaces everything with one rect.
-    #[verus_spec(ensures final(self)@ == seq![r])]
-    pub fn collapse_to(&mut self, r: Inside) {
-        self.0.clear();
-        self.0.push(r);
+    /// Replaces everything with the whole framebuffer.
+    #[verus_spec(
+        ensures
+            final(self).g() == old(self).g(),
+            final(self)@.len() == 1,
+            final(self)@[0].r() == old(self).g().bounds_spec(),
+    )]
+    pub fn fold_to_whole(&mut self) {
+        let whole = self.geom.whole();
+        let mut rects = self.take_rects();
+        rects.clear();
+        rects.push(whole);
+        self.put_rects(rects);
+    }
+    /// Replaces everything with its union (nothing to do when empty).
+    #[verus_spec(
+        ensures
+            final(self).g() == old(self).g(),
+            final(self)@.len() == if old(self)@.len() == 0 { 0nat } else { 1nat },
+    )]
+    pub fn fold_to_union(&mut self) {
+        if let Some(u) = self.union() {
+            let mut rects = self.take_rects();
+            rects.clear();
+            rects.push(u);
+            self.put_rects(rects);
+        }
     }
     /// The union of all rects (None when empty).
-    /// (All rects are assumed to belong to one framebuffer; `Inside::union`
-    /// relies on it.)
     #[verus_spec(u =>
-        requires
-            forall|k: int| 0 <= k < self@.len() ==> (#[trigger] self@[k]).g() == self@[0].g(),
         ensures
             match u {
-                Some(u) => self@.len() > 0 && u.g() == self@[0].g(),
+                Some(u) => self@.len() > 0 && u.g() == self.g(),
                 None => self@.len() == 0,
             }
     )]
     pub fn union(&self) -> Option<Inside> {
-        if self.0.is_empty() {
+        proof! { use_type_invariant(self); }
+        if self.rects.is_empty() {
             return None;
         }
-        let mut u = self.0[0];
+        let mut u = self.rects[0];
+        proof! { assert(u.g() == self.g()); }
         let mut k = 1;
         #[cfg_attr(verus_only, verus_spec(
             invariant
                 1 <= k <= self@.len(),
-                u.g() == self@[0].g(),
-                forall|k: int| 0 <= k < self@.len() ==> (#[trigger] self@[k]).g() == self@[0].g(),
+                u.g() == self.g(),
+                forall|k: int| 0 <= k < self@.len() ==> (#[trigger] self@[k]).g() == self.g(),
             decreases self@.len() - k
         ))]
-        while k < self.0.len() {
-            u = u.union(&self.0[k]);
+        while k < self.rects.len() {
+            u = u.union(&self.rects[k]);
             k += 1;
         }
         Some(u)
     }
-    #[verus_spec(ensures final(self)@.len() == 0)]
+    #[verus_spec(ensures final(self).g() == old(self).g(), final(self)@.len() == 0)]
     pub fn clear(&mut self) {
-        self.0.clear();
+        let mut rects = self.take_rects();
+        rects.clear();
+        self.put_rects(rects);
+    }
+    // The vector is moved out and back in through `*self`, not changed in
+    // place: Verus does not let a call that may unwind (`Vec::push`) hold a
+    // `&mut` to a field of a type with an invariant. (Moving costs no
+    // allocation.)
+    #[verus_spec(v =>
+        ensures final(self).g() == old(self).g(), final(self)@.len() == 0, v@ == old(self)@,
+            forall|k: int| 0 <= k < v@.len() ==> (#[trigger] v@[k]).g() == old(self).g(),
+    )]
+    fn take_rects(&mut self) -> Vec<Inside> {
+        proof! { use_type_invariant(&*self); }
+        let empty = Dirty::new(self.geom);
+        let Dirty { geom: _, rects } = std::mem::replace(self, empty);
+        rects
+    }
+    #[verus_spec(
+        requires forall|k: int| 0 <= k < rects@.len() ==> (#[trigger] rects@[k]).g() == old(self).g(),
+        ensures final(self).g() == old(self).g(), final(self)@ == rects@,
+    )]
+    fn put_rects(&mut self, rects: Vec<Inside>) {
+        *self = Dirty {
+            geom: self.geom,
+            rects,
+        };
+    }
+}
+
+#[verus_verify]
+impl FbGeometry {
+    /// `==`, in a form Verus reads.
+    #[verus_spec(b => ensures b == (*self == *other))]
+    fn same_as(&self, other: &FbGeometry) -> bool {
+        let (a, b) = (self.area, other.area);
+        a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
     }
 }
 
 /// Offset from an output's local coordinates to framebuffer coordinates.
+/// An i64: the difference of two i32 coordinates, held exactly. Only
+/// `FbGeometry::placement_of` makes one.
 #[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
-    pub off_x: i32,
-    pub off_y: i32,
+    off_x: i64,
+    off_y: i64,
 }
 
 /// One output-local rect mapped into the framebuffer and clipped to it.
@@ -448,11 +597,9 @@ impl ClippedRect {
 }
 
 /// Maps output-local rects into the framebuffer `fb` and clips them to it.
-/// Empty inputs and rects fully outside are dropped.
+/// Empty inputs and rects fully outside are dropped. Any rects are accepted
+/// (they come from Windows), with any placement.
 #[verus_spec(out =>
-    requires
-        forall|k: int| 0 <= k < rects@.len() ==> #[trigger] local_in_coord(rects@[k]),
-        -65535 <= at.off_x <= 65535, -65535 <= at.off_y <= 65535,
     ensures
         out@.len() <= rects@.len(),
         forall|o: int| 0 <= o < out@.len() ==> (#[trigger] out@[o]).fb_spec().g() == *fb
@@ -464,13 +611,15 @@ pub fn clip_to_framebuffer(
     fb: &FbGeometry,
 ) -> Vec<ClippedRect> {
     let mut out: Vec<ClippedRect> = Vec::new();
+    proof! { use_type_invariant(&at); }
+    let (ox, oy) = (at.off_x, at.off_y);
     let mut k = 0;
     #[cfg_attr(verus_only, verus_spec(
         invariant
             k <= rects@.len(),
             out@.len() <= k,
-            forall|k: int| 0 <= k < rects@.len() ==> #[trigger] local_in_coord(rects@[k]),
-            -65535 <= at.off_x <= 65535, -65535 <= at.off_y <= 65535,
+            ox == at.off_x, oy == at.off_y,
+            -0x1_0000_0000 <= ox <= 0x1_0000_0000, -0x1_0000_0000 <= oy <= 0x1_0000_0000,
             forall|o: int| 0 <= o < out@.len() ==> (#[trigger] out@[o]).fb_spec().g() == *fb
                 && exists|k: int| 0 <= k < rects@.len() && #[trigger] reads_inside(rects@[k], out@[o]),
         decreases rects@.len() - k
@@ -478,19 +627,18 @@ pub fn clip_to_framebuffer(
     while k < rects.len() {
         let r = &rects[k];
         if !r.is_empty() {
-            proof! { assert(local_in_coord(rects@[k as int])); }
             let d = Rect::<Fb>::new(
-                r.left + at.off_x,
-                r.top + at.off_y,
-                r.right + at.off_x,
-                r.bottom + at.off_y,
+                add_sat(r.left as i64, ox),
+                add_sat(r.top as i64, oy),
+                add_sat(r.right as i64, ox),
+                add_sat(r.bottom as i64, oy),
             );
             if let Some(c) = fb.clip(d) {
-                proof! { use_type_invariant(&c); }
+                proof! { use_type_invariant(&c); use_type_invariant(fb); }
                 let cr = ClippedRect {
                     fb: c,
-                    src_x: c.rect.left - at.off_x,
-                    src_y: c.rect.top - at.off_y,
+                    src_x: (c.rect.left as i64 - ox) as i32,
+                    src_y: (c.rect.top as i64 - oy) as i32,
                 };
                 out.push(cr);
                 proof! { assert(reads_inside(rects@[k as int], out@[out@.len() - 1])); }
@@ -516,13 +664,25 @@ pub struct ExFb(Fb);
 #[verifier::external_body]
 pub struct ExLocal(Local);
 
-/// Desktop coordinates are assumed to lie within this range.
+/// Desktop coordinates of a framebuffer's area lie within this range.
 pub open spec fn in_coord(v: i32) -> bool {
     -32768 <= v <= 32767
 }
 
-pub open spec fn local_in_coord(r: Rect<Local>) -> bool {
-    in_coord(r.left) && in_coord(r.top) && in_coord(r.right) && in_coord(r.bottom)
+pub open spec fn fits_i32(v: int) -> bool {
+    i32::MIN <= v <= i32::MAX
+}
+
+/// `v` saturated to i32.
+pub open spec fn clamp_i32(v: int) -> int {
+    if v < i32::MIN { i32::MIN as int } else if v > i32::MAX { i32::MAX as int } else { v }
+}
+
+/// What `of_area` checks besides emptiness: the corners lie in the
+/// coordinate range and the framebuffer's size fits in usize.
+pub open spec fn area_ok(a: Rect<Desktop>) -> bool {
+    in_coord(a.left) && in_coord(a.top) && in_coord(a.right) && in_coord(a.bottom)
+        && (a.right - a.left) * 4 * (a.bottom - a.top) <= usize::MAX
 }
 
 impl<S: Space> Rect<S> {
@@ -553,8 +713,7 @@ impl<S: Space> Rect<S> {
 impl FbGeometry {
     #[verifier::type_invariant]
     closed spec fn inv(&self) -> bool {
-        !self.area.empty() && in_coord(self.area.left) && in_coord(self.area.top)
-            && in_coord(self.area.right) && in_coord(self.area.bottom)
+        !self.area.empty() && area_ok(self.area)
     }
     pub closed spec fn of(area: Rect<Desktop>) -> FbGeometry {
         FbGeometry { area }
@@ -570,11 +729,6 @@ impl FbGeometry {
     }
     pub open spec fn bounds_spec(&self) -> Rect<Fb> {
         Rect { left: 0, top: 0, right: self.w() as i32, bottom: self.h() as i32, _space: PhantomData }
-    }
-    /// A framebuffer-sized buffer's size fits in usize. Always true on 64
-    /// bits (`lemma_fits_on_64_bits`); not on 32 bits (KI-14).
-    pub open spec fn fits(&self) -> bool {
-        self.w() * 4 * self.h() <= usize::MAX
     }
 }
 
@@ -593,8 +747,30 @@ impl Inside {
 }
 
 impl Dirty {
+    /// Every rect belongs to the list's framebuffer.
+    #[verifier::type_invariant]
+    closed spec fn inv(&self) -> bool {
+        forall|k: int| 0 <= k < self.rects@.len() ==> (#[trigger] self.rects@[k]).g() == self.geom
+    }
     pub closed spec fn view(&self) -> Seq<Inside> {
-        self.0@
+        self.rects@
+    }
+    pub closed spec fn g(&self) -> FbGeometry {
+        self.geom
+    }
+}
+
+impl Placement {
+    /// The difference of two i32 coordinates.
+    #[verifier::type_invariant]
+    closed spec fn inv(&self) -> bool {
+        -0x1_0000_0000 <= self.off_x <= 0x1_0000_0000 && -0x1_0000_0000 <= self.off_y <= 0x1_0000_0000
+    }
+    pub closed spec fn dx(&self) -> int {
+        self.off_x as int
+    }
+    pub closed spec fn dy(&self) -> int {
+        self.off_y as int
     }
 }
 
@@ -609,23 +785,6 @@ pub closed spec fn reads_inside(l: Rect<Local>, c: ClippedRect) -> bool {
     let f = c.fb.r();
     l.left <= c.src_x && c.src_x + (f.right - f.left) <= l.right
         && l.top <= c.src_y && c.src_y + (f.bottom - f.top) <= l.bottom
-}
-
-/// On 64 bits every framebuffer's size fits in usize (on 32 bits it need not:
-/// KI-14).
-pub proof fn lemma_fits_on_64_bits(tracked g: &FbGeometry)
-    requires
-        usize::MAX == u64::MAX,
-    ensures
-        g.fits(),
-{
-    use_type_invariant(g);
-    let (w, h) = (g.w(), g.h());
-    assert(w * 4 * h <= 65535 * 4 * 65535) by (nonlinear_arith)
-        requires
-            1 <= w <= 65535,
-            1 <= h <= 65535,
-    ;
 }
 
 /// Row y of a buffer of h rows of s bytes ends inside the buffer.
@@ -643,7 +802,9 @@ proof fn lemma_row_in_buffer(s: int, y: int, h: int)
 /// Copies the rows of `r` between two framebuffer-sized buffers.
 pub fn copy_rows(dst: &mut [u8], src: &[u8], r: &Inside) {
     for y in r.rows() {
-        let range = r.row_range(y);
+        let Some(range) = r.row_range(y) else {
+            continue;
+        };
         dst[range.clone()].copy_from_slice(&src[range]);
     }
 }
@@ -654,41 +815,90 @@ pub fn copy_rows(dst: &mut [u8], src: &[u8], r: &Inside) {
 pub fn copy_clipped(dst: &mut [u8], src: &[u8], src_pitch: usize, cr: &ClippedRect) {
     let row_bytes = cr.fb.rect.width() as usize * 4;
     for (i, y) in cr.fb.rows().enumerate() {
+        let Some(range) = cr.fb.row_range(y) else {
+            continue;
+        };
         let s = (cr.src_y as usize + i) * src_pitch + cr.src_x as usize * 4;
-        dst[cr.fb.row_range(y)].copy_from_slice(&src[s..s + row_bytes]);
+        dst[range].copy_from_slice(&src[s..s + row_bytes]);
     }
 }
 
 /// Compares `r` between two framebuffer-sized buffers in tiles of `tile` px
-/// and returns the differing tiles (clipped to r). Pure comparison; the caller copies.
+/// and returns the differing tiles (clipped to r). Pure comparison; the
+/// caller copies. A `tile` below 1 compares `r` as one tile.
+#[verus_spec(out =>
+    ensures
+        forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).g() == r.g()
+            && r.r().left <= out@[k].r().left && out@[k].r().right <= r.r().right
+            && r.r().top <= out@[k].r().top && out@[k].r().bottom <= r.r().bottom,
+)]
 pub fn diff_tiles(a: &[u8], b: &[u8], r: &Inside, tile: i32) -> Vec<Inside> {
-    let mut changed = Vec::new();
+    proof! { use_type_invariant(r); use_type_invariant(&r.geom); }
+    let tile = if tile < 1 { i32::MAX } else { tile };
     let (rc, geom) = (r.rect, r.geom);
+    let mut changed: Vec<Inside> = Vec::new();
     let mut ty = rc.top;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            rc == r.r(), geom == r.g(), tile >= 1,
+            0 <= rc.left < rc.right <= geom.w() <= 65535,
+            0 <= rc.top < rc.bottom <= geom.h() <= 65535,
+            rc.top <= ty <= rc.bottom,
+            forall|k: int| 0 <= k < changed@.len() ==> (#[trigger] changed@[k]).g() == r.g()
+                && rc.left <= changed@[k].r().left && changed@[k].r().right <= rc.right
+                && rc.top <= changed@[k].r().top && changed@[k].r().bottom <= rc.bottom,
+        decreases rc.bottom - ty
+    ))]
     while ty < rc.bottom {
+        // the next row of tiles starts at ty + tile, unless that is past r
+        let bottom = if tile >= rc.bottom - ty {
+            rc.bottom
+        } else {
+            ty + tile
+        };
         let mut tx = rc.left;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                rc == r.r(), geom == r.g(), tile >= 1,
+                0 <= rc.left < rc.right <= geom.w() <= 65535,
+                0 <= rc.top < rc.bottom <= geom.h() <= 65535,
+                rc.top <= ty < bottom <= rc.bottom,
+                rc.left <= tx <= rc.right,
+                forall|k: int| 0 <= k < changed@.len() ==> (#[trigger] changed@[k]).g() == r.g()
+                    && rc.left <= changed@[k].r().left && changed@[k].r().right <= rc.right
+                    && rc.top <= changed@[k].r().top && changed@[k].r().bottom <= rc.bottom,
+            decreases rc.right - tx
+        ))]
         while tx < rc.right {
+            let right = if tile >= rc.right - tx {
+                rc.right
+            } else {
+                tx + tile
+            };
             let t = Inside {
-                rect: Rect::new(
-                    tx,
-                    ty,
-                    (tx + tile).min(rc.right),
-                    (ty + tile).min(rc.bottom),
-                ),
+                rect: Rect::new(tx, ty, right, bottom),
                 geom,
             };
-            let differs = t.rows().any(|y| {
-                let range = t.row_range(y);
-                a[range.clone()] != b[range]
-            });
-            if differs {
+            if rows_differ(a, b, &t) {
                 changed.push(t);
             }
-            tx += tile;
+            tx = right;
         }
-        ty += tile;
+        ty = bottom;
     }
     changed
+}
+
+/// Whether any row of `t` differs between `a` and `b`. Trusted by Verus:
+/// safe code with no `requires`, which Verus cannot read (a closure and
+/// slice comparisons); a buffer shorter than the framebuffer panics on the
+/// bounds check.
+#[verus_verify(external_body)]
+fn rows_differ(a: &[u8], b: &[u8], t: &Inside) -> bool {
+    t.rows().any(|y| match t.row_range(y) {
+        Some(range) => a[range.clone()] != b[range],
+        None => false,
+    })
 }
 
 #[cfg(test)]
@@ -829,14 +1039,93 @@ mod tests {
     }
 
     #[test]
+    fn geo_10_an_area_outside_the_coordinate_range_has_no_geometry() {
+        assert!(FbGeometry::of_area(Rect::new(-32769, 0, 100, 100)).is_none());
+        assert!(FbGeometry::of_area(Rect::new(0, 0, 32768, 100)).is_none());
+        assert!(FbGeometry::of_area(Rect::new(i32::MIN, 0, i32::MAX, 100)).is_none());
+        // the largest area: 65535 x 65535, 16 GiB, fits a 64-bit usize only
+        let largest = FbGeometry::of_area(Rect::new(-32768, -32768, 32767, 32767));
+        assert_eq!(largest.is_some(), usize::BITS == 64);
+    }
+
+    #[test]
+    fn geo_11_coordinates_from_windows_saturate_and_clip_as_if_exact() {
+        let g = FbGeometry::of_area(Rect::new(-100, -100, 100, 100)).unwrap();
+        // to_fb: i32::MAX - (-100) does not fit; saturates, still clips right
+        let far = g.to_fb(Rect::new(i32::MIN, 50, i32::MAX, 60));
+        assert_eq!((far.left, far.right), (i32::MIN + 100, i32::MAX));
+        assert_eq!(g.clip(far).unwrap().rect(), Rect::new(0, 150, 200, 160));
+        // an offset beyond i32 is kept exact, so a local rect at the other
+        // end of i32 lands where exact arithmetic puts it
+        let at = g.placement_of(Rect::new(i32::MAX, i32::MIN, i32::MAX, i32::MIN));
+        assert_eq!(
+            at,
+            Placement {
+                off_x: i32::MAX as i64 + 100,
+                off_y: i32::MIN as i64 + 100
+            }
+        );
+        let local = [Rect::<Local>::new(
+            i32::MIN,
+            i32::MAX - 10,
+            i32::MIN + 10,
+            i32::MAX,
+        )];
+        let res = clip_to_framebuffer(&local, at, &g);
+        assert_eq!(res.len(), 1);
+        let c = res[0];
+        assert_eq!(c.fb().rect(), Rect::new(99, 89, 109, 99));
+        assert_eq!((c.src_x, c.src_y), (i32::MIN, i32::MAX - 10));
+        // far outside on both axes: dropped
+        let local = [Rect::<Local>::new(
+            i32::MAX - 10,
+            i32::MIN,
+            i32::MAX,
+            i32::MIN + 10,
+        )];
+        assert!(clip_to_framebuffer(&local, at, &g).is_empty());
+    }
+
+    #[test]
+    fn geo_12_a_rect_of_another_framebuffer_makes_dirty_whole() {
+        let (g, other) = (fb(100, 100), fb(50, 50));
+        let mut d = Dirty::new(g);
+        d.mark(g.clip(Rect::new(1, 1, 2, 2)).unwrap());
+        d.mark(other.clip(Rect::new(1, 1, 2, 2)).unwrap());
+        assert_eq!(d.len(), 1);
+        assert_eq!(d.get(0).rect(), g.bounds());
+    }
+
+    #[test]
+    fn geo_13_diff_tiles_accepts_any_tile_size() {
+        let g = fb(130, 70);
+        let a = vec![0u8; g.bytes()];
+        let mut b = vec![0u8; g.bytes()];
+        b[((69 * 130 + 129) * 4) as usize] = 1; // last pixel differs
+        let r = g.clip(Rect::new(10, 10, 130, 70)).unwrap();
+        // below 1, and too large to add: the rect is one tile
+        for tile in [0, -5, i32::MIN, i32::MAX] {
+            assert_eq!(
+                rects(&diff_tiles(&a, &b, &r, tile)),
+                vec![r.rect()],
+                "tile {tile}"
+            );
+        }
+        assert_eq!(
+            rects(&diff_tiles(&a, &b, &r, 1)),
+            vec![Rect::new(129, 69, 130, 70)]
+        );
+    }
+
+    #[test]
     fn geo_09_dirty_union_and_collapse() {
         let g = fb(100, 100);
-        let mut d = Dirty::new();
+        let mut d = Dirty::new(g);
         assert!(d.union().is_none());
         d.mark(g.clip(Rect::new(0, 0, 10, 10)).unwrap());
         d.mark(g.clip(Rect::new(50, 60, 70, 90)).unwrap());
         assert_eq!(d.union().unwrap().rect(), Rect::new(0, 0, 70, 90));
-        d.collapse_to(g.whole());
+        d.fold_to_whole();
         assert_eq!(d.len(), 1);
     }
 }

@@ -3,6 +3,18 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version numbers follow [Semantic Versioning](https://semver.org/).
 At release time, the section whose heading matches the tag (`## [X.Y.Z]`) becomes the Release notes ([releasing.md](docs/releasing.md)).
 
+## [Unreleased]
+
+### Changed
+- The functions the Windows modules call in the portable code now accept any input, so the Verus proofs no longer rest on assumptions about it ([testing.md §1.1](docs/testing.md#11-proofs)):
+  - `StartW8V2` fails, with a line in the log, when the virtual screen lies outside -32768..32767 or its framebuffer would not fit in memory. Windows keeps the virtual screen within that range, so a real machine should not see this.
+  - Coordinates from Windows that would leave the 32-bit range are saturated instead of overflowing. They are then outside the framebuffer and are dropped as before.
+  - A changed rect that belongs to another framebuffer makes the whole screen dirty. The engine has one framebuffer, so this does not happen.
+
+### Fixed
+- The unread count of the change ring saturates at 4,294,967,295 instead of overflowing. Before, after 2^32 records without a read (about 2.3 years at 60 publishes per second), it panicked in debug builds and wrapped to 0 in the released DLL.
+- In the 32-bit DLL, a framebuffer whose size does not fit in 32 bits (a virtual screen over 2^30 pixels) is refused at start. Before, its size wrapped around.
+
 ## [0.3.0] - 2026-11-30
 
 The first public release. Versions up to 0.2.0 were not published.

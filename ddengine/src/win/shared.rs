@@ -213,7 +213,7 @@ impl SharedSession {
         // SAFETY: this is the only ChangeRing made for this session. Known
         // exception (docs/known-issues.md KI-11): a capture thread that did
         // not stop still writes the same named mapping through its own session.
-        let ring = unsafe { ChangeRing::new(Arc::clone(&session), *geom) };
+        let ring = unsafe { ChangeRing::new(Arc::clone(&session)) };
         let fb = FbWriter {
             session: Arc::clone(&session),
             lock: fb_lock,
@@ -264,11 +264,14 @@ impl FbLocked<'_> {
     pub fn copy_rows_from(&mut self, src: &[u8], r: &Inside) {
         assert_eq!(*r.geometry(), self.geom, "framebuffer geometry mismatch");
         for y in r.rows() {
-            let range = r.row_range(y);
+            let Some(range) = r.row_range(y) else {
+                continue;
+            };
             let row = &src[range.clone()]; // bounds-checked against src
-            // SAFETY: `range` lies inside the view (Inside is within the
-            // geometry the view was created for); the lock is held; no
-            // Rust reference to the view exists, so a raw copy cannot alias one.
+            // SAFETY: `range` ends within geom.bytes() (`Inside::row_range`,
+            // proved by Verus: docs/testing.md §1.1), the length of the view
+            // for this geometry (checked above); the lock is held; no Rust
+            // reference to the view exists, so a raw copy cannot alias one.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     row.as_ptr(),

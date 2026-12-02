@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use vstd::prelude::*;
 
 use crate::abi::{AbiPoint, AbiRect, ChangesBuf, ChangesRecord, MAX_CHANGES_BUF, RecordType};
-use crate::geometry::{Dirty, Fb, FbGeometry, Rect};
+use crate::geometry::{Dirty, Fb, Rect};
 
 /// Memory that holds the `ChangesBuf` shared with winvnc.
 ///
@@ -46,7 +46,6 @@ pub unsafe trait RingMemory: Send + Sync {
 #[verus_verify]
 pub struct ChangeRing<M: RingMemory> {
     mem: Arc<M>,
-    geom: FbGeometry,
     unread: u32, // records published since the consumer last reset the event
 }
 
@@ -63,12 +62,8 @@ impl<M: RingMemory> ChangeRing<M> {
     /// At most one `ChangeRing` may exist for the memory at a time (single
     /// producer: the records are written without synchronisation).
     #[verus_spec(r => ensures r.unread_spec() == 0)]
-    pub unsafe fn new(mem: Arc<M>, geom: FbGeometry) -> Self {
-        Self {
-            mem,
-            geom,
-            unread: 0,
-        }
+    pub unsafe fn new(mem: Arc<M>) -> Self {
+        Self { mem, unread: 0 }
     }
 
     #[verus_verify(external)]
@@ -94,17 +89,12 @@ impl<M: RingMemory> ChangeRing<M> {
     /// everything published so far has been read.
     /// Returns the number of records written (0 when pending was empty).
     ///
-    /// Verus proves (docs/testing.md §1.1) that every record goes to an index
-    /// 1 ..= MAX_CHANGES_BUF-1 (the `requires` of `write_record`), the records
-    /// to distinct indices in the order of the contract's rule, and that the
-    /// published counter is a valid index (`store_counter`). The `requires`
-    /// below are not checked: KI-13, and one framebuffer for all rects.
+    /// Verus proves (docs/testing.md §1.1), for a ring in any state and any
+    /// pending rects, that every record goes to an index 1 ..= MAX_CHANGES_BUF-1
+    /// (the `requires` of `write_record`), the records to distinct indices in
+    /// the order of the contract's rule, and that the published counter is a
+    /// valid index (`store_counter`). The unread count saturates at u32::MAX.
     #[verus_spec(written =>
-        requires
-            old(self).unread_spec() as int + Self::MAX_PENDING_BEFORE_UNION <= u32::MAX,
-            old(self).unread_spec() as int + old(pending)@.len() <= usize::MAX,
-            forall|k: int| 0 <= k < old(pending)@.len()
-                ==> (#[trigger] old(pending)@[k]).g() == old(pending)@[0].g(),
         ensures
             final(pending)@.len() == 0,
             written <= Self::MAX_PENDING_BEFORE_UNION,
@@ -117,14 +107,11 @@ impl<M: RingMemory> ChangeRing<M> {
         if pending.is_empty() {
             return 0;
         }
-        if self.unread as usize + pending.len() > Self::MAX_UNREAD as usize {
-            pending.collapse_to(self.geom.whole());
+        // unread + pending > MAX_UNREAD, without a sum that could overflow
+        if pending.len() > Self::MAX_UNREAD.saturating_sub(self.unread) as usize {
+            pending.fold_to_whole();
         } else if pending.len() > Self::MAX_PENDING_BEFORE_UNION {
-            let u = match pending.union() {
-                Some(u) => u,
-                None => unreached(),
-            };
-            pending.collapse_to(u);
+            pending.fold_to_union();
         }
 
         // winvnc could have written any value into the counter
@@ -162,7 +149,7 @@ impl<M: RingMemory> ChangeRing<M> {
         self.store_counter(c);
 
         let written = pending.len();
-        self.unread += written as u32;
+        self.unread = self.unread.saturating_add(written as u32);
         pending.clear();
         written
     }
@@ -241,12 +228,6 @@ fn blit_record(r: Rect<Fb>) -> ChangesRecord {
         },
         point: AbiPoint { x: 0, y: 0 },
     }
-}
-
-#[verus_verify(external_body)]
-#[verus_spec(requires false)]
-fn unreached() -> ! {
-    unreachable!("pending is not empty")
 }
 
 // Specifications and lemmas: erased from a normal build.
@@ -346,7 +327,7 @@ pub(crate) mod tests {
         }
     }
 
-    use crate::geometry::{Fb, Rect};
+    use crate::geometry::{Fb, FbGeometry, Rect};
 
     fn geom() -> FbGeometry {
         FbGeometry::of_area(Rect::new(0, 0, 1920, 1080)).unwrap()
@@ -354,12 +335,12 @@ pub(crate) mod tests {
     fn fixture() -> (Arc<HeapRing>, ChangeRing<HeapRing>) {
         let mem = HeapRing::new();
         // SAFETY: test-only; one ring per HeapRing
-        let ring = unsafe { ChangeRing::new(Arc::clone(&mem), geom()) };
+        let ring = unsafe { ChangeRing::new(Arc::clone(&mem)) };
         (mem, ring)
     }
     fn dirty(rects: impl IntoIterator<Item = Rect<Fb>>) -> Dirty {
         let g = geom();
-        let mut d = Dirty::new();
+        let mut d = Dirty::new(g);
         for r in rects {
             d.mark(g.clip(r).unwrap());
         }
@@ -442,8 +423,22 @@ pub(crate) mod tests {
         for _ in 0..3 {
             ring.publish(&mut one(), false);
         }
-        assert_eq!(ring.publish(&mut Dirty::new(), true), 0);
+        assert_eq!(ring.publish(&mut Dirty::new(geom()), true), 0);
         assert_eq!(ring.unread(), 0); // consumer_idle is applied before the empty check
+    }
+
+    #[test]
+    fn ring_08_the_unread_count_saturates_instead_of_wrapping() {
+        // Before, the count overflowed at u32::MAX (a panic with overflow
+        // checks, a wrap to 0 without).
+        let (mem, mut ring) = fixture();
+        ring.unread = u32::MAX - 1;
+        assert_eq!(ring.publish(&mut one(), false), 1);
+        assert_eq!(ring.unread(), u32::MAX);
+        let r = mem.rec(ring.counter()).rect;
+        assert_eq!((r.right, r.bottom), (1920, 1080)); // folded: too many unread
+        ring.publish(&mut one(), false);
+        assert_eq!(ring.unread(), u32::MAX);
     }
 
     #[test]
@@ -506,9 +501,8 @@ mod proofs {
     }
 
     fn ring() -> ChangeRing<StaticRing> {
-        let geom = FbGeometry::of_area(Rect::new(0, 0, 1920, 1080)).unwrap();
         // SAFETY: the only ring for this memory
-        unsafe { ChangeRing::new(Arc::new(StaticRing), geom) }
+        unsafe { ChangeRing::new(Arc::new(StaticRing)) }
     }
     /// An index as `write_record` requires it.
     fn any_valid_index() -> u32 {
