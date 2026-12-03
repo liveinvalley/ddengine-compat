@@ -3,6 +3,8 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version numbers follow [Semantic Versioning](https://semver.org/).
 At release time, the section whose heading matches the tag (`## [X.Y.Z]`) becomes the Release notes ([releasing.md](docs/releasing.md)).
 
+## [Unreleased]
+
 ## [0.4.0] - 2026-12-03
 
 This release makes the DLL check at run time what it gets from Windows, and adds formal proofs of its portable code. In normal use it behaves as 0.3.0: the new checks only act on inputs a real machine should not produce, and each then fails cleanly with a line in the log instead of writing out of bounds, wrapping around or panicking.
