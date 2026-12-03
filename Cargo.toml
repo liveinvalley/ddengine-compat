@@ -9,7 +9,7 @@ members = ["ddengine", "ddtest"]
 # The one version of the project: both crates and the release tag use it
 # (docs/releasing.md).
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 # The oldest Rust that builds the workspace: what the dependencies need
 # (parking_lot 0.13 asks for 1.95). CI builds with exactly this version.

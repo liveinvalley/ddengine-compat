@@ -16,7 +16,7 @@ checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
 
 [[package]]
 name = "ddengine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
  "vstd",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "ddtest"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows",
 ]

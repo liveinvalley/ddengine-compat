@@ -3,7 +3,30 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version numbers follow [Semantic Versioning](https://semver.org/).
 At release time, the section whose heading matches the tag (`## [X.Y.Z]`) becomes the Release notes ([releasing.md](docs/releasing.md)).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-03
+
+This release makes the DLL check at run time what it gets from Windows, and adds formal proofs of its portable code. In normal use it behaves as 0.3.0: the new checks only act on inputs a real machine should not produce, and each then fails cleanly with a line in the log instead of writing out of bounds, wrapping around or panicking.
+
+### Installing
+1. Download the zip that matches your winvnc: `x64` for a 64-bit winvnc (`ddengine64.dll`), `x86` for a 32-bit one (`ddengine.dll`) ([usage.md §2](docs/usage.md#2-64-bit-and-32-bit)).
+2. Check the download against `SHA256SUMS.txt`, for example with `Get-FileHash <zip> -Algorithm SHA256` in PowerShell.
+3. Stop the UltraVNC service, keep the original DLL, put the new one next to `winvnc.exe` and start the service again ([usage.md §3](docs/usage.md#3-installing)).
+4. To roll back, put the original DLL back ([usage.md §5](docs/usage.md#5-rolling-back)).
+
+Try it on one machine of your own first.
+
+### Environment checked and known limitations
+- Checked on one real machine (Windows 11, x64, UltraVNC 1.8.3.0 with "Video driver" on): `ddtest` capture run and API walk, and inside winvnc UAC, lock, sign-out, sign-in, resolution changes, a second monitor connected and disconnected, and resume from sleep ([verification.md](docs/verification.md)).
+- That check used a cross-built x64 DLL of the same source. The released files are built with the MSVC targets and have not been tried on a real machine yet; neither has the 32-bit DLL.
+- Not tried: a monitor to the left of or above the primary one, more than two monitors, Windows 10, RDP, machines without a GPU.
+- Windows 10 or later. winvnc does not use ddengine on the UAC, lock and logon desktops; it captures those itself ([known-issues.md](docs/known-issues.md)).
+
+### Added
+- Formal verification of the portable code, run by CI on every change ([testing.md §1.1](docs/testing.md#11-proofs)):
+  - [Verus](https://github.com/verus-lang/verus) proves, for every input: the change ring writes each record to a valid slot (never index 0) in the order winvnc reads them, folds as specified and keeps the unread count right; rects and their rows stay inside the framebuffer, for 32- and 64-bit builds; the pixel copies copy exactly the rect and refuse buffers that do not fit; the tile comparison reports exactly the tiles that changed; deadlines hold across the wrap of the tick counter.
+  - [Kani](https://model-checking.github.io/kani/) proves what Verus trusts: the raw writes into the shared memory, the atomic counter, the handling of the mapped memory, and one assumed specification of the standard library ([testing.md §1.2](docs/testing.md#12-kani-proofs-of-what-verus-trusts)).
+  - The proofs are erased when the DLL is built; nothing of them runs in it.
+- For building from source: `scripts/install-proof-tools.sh` installs the pinned proof tools, and `scripts/build-cross.sh` also lints the Windows modules.
 
 ### Changed
 - The functions the Windows modules call in the portable code now accept any input, so the Verus proofs no longer rest on assumptions about it ([testing.md §1.1](docs/testing.md#11-proofs)):
